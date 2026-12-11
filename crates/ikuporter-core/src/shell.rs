@@ -1,9 +1,10 @@
 //! Execution of shell scriptlets and recipe actions.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use crate::error::{Context, Error, Result};
 use crate::util::filtered_env;
@@ -84,39 +85,26 @@ where
         .spawn()
         .with_context(|| format!("spawning shell script in {}", cwd.display()))?;
 
-    // Interleave stdout and stderr by reading both pipes on separate threads
-    // and forwarding complete lines through a shared sink.
+    // Forward stdout and stderr live while the child runs. Two reader threads
+    // feed a channel; the caller's callback runs on this thread, preserving the
+    // `FnMut` contract and making output visible as soon as a line is written.
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink_out = sink.clone();
-    let out_thread = std::thread::spawn(move || {
-        for line in BufReader::new(stdout)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            sink_out.lock().unwrap().push(line);
-        }
-    });
-    let sink_err = sink.clone();
-    let err_thread = std::thread::spawn(move || {
-        for line in BufReader::new(stderr)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            sink_err.lock().unwrap().push(line);
-        }
-    });
+    let (sender, receiver) = mpsc::channel::<String>();
+    let stdout_sender = sender.clone();
+    let out_thread = std::thread::spawn(move || stream_lines(stdout, stdout_sender));
+    let stderr_sender = sender.clone();
+    let err_thread = std::thread::spawn(move || stream_lines(stderr, stderr_sender));
+    drop(sender);
+
+    while let Ok(line) = receiver.recv() {
+        on_line(&line);
+    }
 
     let status = child.wait().context("waiting for shell script")?;
     let _ = out_thread.join();
     let _ = err_thread.join();
-
-    let lines = std::mem::take(&mut *sink.lock().unwrap());
-    for line in &lines {
-        on_line(line);
-    }
 
     if !status.success() {
         return Err(Error::Message(format!(
@@ -125,6 +113,29 @@ where
         )));
     }
     Ok(())
+}
+
+/// Read newline-delimited output from a pipe and send it to the forwarding
+/// channel until EOF or until the receiver goes away.
+fn stream_lines<R: Read>(reader: R, sender: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+                    buffer.pop();
+                }
+                let line = String::from_utf8_lossy(&buffer).into_owned();
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Render a complete recipe action invoker for the given phase.

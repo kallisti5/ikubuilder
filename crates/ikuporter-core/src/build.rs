@@ -144,11 +144,22 @@ where
     policy.check_port(port)?;
     port.create_work_dirs()?;
 
+    log(&format!(
+        "building {} revision {} for {}",
+        port.versioned_name(),
+        recipe.revision,
+        port.effective_target_architecture
+    ));
+    log(&format!("work directory: {}", port.work_dir.display()));
+
     let staging = Staging::create(port)?;
     let variables = staging.shell_variables(port);
 
     let layouts = prepare_sources(port, &recipe, options, &mut log)?;
-    populate_additional_files(port)?;
+    if layouts.is_empty() {
+        log("no source archives (meta port or package-based source)");
+    }
+    populate_additional_files(port, &mut log)?;
 
     let action_dir = layouts
         .first()
@@ -159,58 +170,83 @@ where
             .with_context(|| format!("creating {}", action_dir.display()))?;
     }
 
-    if options.patch && recipe.has_phase(Phase::Patch) {
-        run_phase(
-            port,
-            Phase::Patch,
-            &variables,
-            &action_dir,
-            options,
-            &mut log,
-        )?;
-        port.set_flag("patch", "1")?;
-    }
-
-    if options.build && recipe.has_phase(Phase::Build) {
-        if port.check_flag("build", "1") && !options.force {
-            log("skipping build (already done; use --force to rebuild)");
-        } else {
+    if options.patch {
+        if recipe.has_phase(Phase::Patch) {
             run_phase(
                 port,
-                Phase::Build,
+                Phase::Patch,
                 &variables,
                 &action_dir,
                 options,
                 &mut log,
             )?;
-            port.set_flag("build", "1")?;
+            port.set_flag("patch", "1")?;
+        } else {
+            log("no PATCH function; skipping patch phase");
         }
+    } else {
+        log("patching disabled");
     }
 
-    if options.package && recipe.has_phase(Phase::Install) {
-        run_phase(
-            port,
-            Phase::Install,
-            &variables,
-            &action_dir,
-            options,
-            &mut log,
-        )?;
+    if options.build {
+        if recipe.has_phase(Phase::Build) {
+            if port.check_flag("build", "1") && !options.force {
+                log(
+                    "skipping build: already built in this work directory (use --force to rebuild)",
+                );
+            } else {
+                run_phase(
+                    port,
+                    Phase::Build,
+                    &variables,
+                    &action_dir,
+                    options,
+                    &mut log,
+                )?;
+                port.set_flag("build", "1")?;
+            }
+        } else {
+            log("no BUILD function; skipping build phase");
+        }
+    } else {
+        log("building disabled");
     }
 
-    if options.test && recipe.has_phase(Phase::Test) {
-        run_phase(
-            port,
-            Phase::Test,
-            &variables,
-            &action_dir,
-            options,
-            &mut log,
-        )?;
+    if options.package {
+        if recipe.has_phase(Phase::Install) {
+            run_phase(
+                port,
+                Phase::Install,
+                &variables,
+                &action_dir,
+                options,
+                &mut log,
+            )?;
+        } else {
+            log("no INSTALL function; skipping install phase");
+        }
+    } else {
+        log("packaging disabled");
+    }
+
+    if options.test {
+        if recipe.has_phase(Phase::Test) {
+            run_phase(
+                port,
+                Phase::Test,
+                &variables,
+                &action_dir,
+                options,
+                &mut log,
+            )?;
+        } else {
+            log("no TEST function; skipping test phase");
+        }
     }
 
     let mut outputs = Vec::new();
     if options.package {
+        log("collecting packages");
         for package in port.packages.clone() {
             if package.is_source() {
                 continue;
@@ -234,6 +270,11 @@ where
         }
     }
 
+    log(&format!(
+        "finished {} ({} package(s))",
+        port.versioned_name(),
+        outputs.len()
+    ));
     Ok(outputs)
 }
 
@@ -261,18 +302,26 @@ where
         }
 
         log(&format!(
-            "fetching source {} ({})",
+            "fetching source {} -> {}",
             layout.index,
             layout.fetch_target.display()
         ));
         source::fetch(port, &layout, spec)?;
         source::validate_checksum(port, &layout, spec)?;
+        log(&format!("checksum ready for source {}", layout.index));
 
         log(&format!("unpacking source {}", layout.index));
         source::unpack(port, &layout)?;
 
-        if options.patch {
+        if options.patch && !layout.patches.is_empty() {
+            log(&format!(
+                "applying {} patch file(s) to source {}",
+                layout.patches.len(),
+                layout.index
+            ));
             source::apply_patches(port, &layout, !options.no_git_repo)?;
+        } else if !options.patch {
+            log(&format!("skipping patches for source {}", layout.index));
         }
 
         layouts.push(layout);
@@ -280,10 +329,17 @@ where
     Ok(layouts)
 }
 
-fn populate_additional_files(port: &Port) -> Result<()> {
+fn populate_additional_files<F>(port: &Port, log: &mut F) -> Result<()>
+where
+    F: FnMut(&str),
+{
     if !port.additional_files_dir.is_dir() {
         return Ok(());
     }
+    log(&format!(
+        "copying additional files from {}",
+        port.additional_files_dir.display()
+    ));
     let target = port.work_dir.join("additional-files");
     util::copy_dir_all(&port.additional_files_dir, &target)?;
     Ok(())
@@ -317,9 +373,23 @@ where
     );
     let env = shell::shell_env(&BTreeMap::new());
 
-    log(&format!("running {} phase", phase));
-    shell::run_shell_streaming(&script, &env, cwd, log)
-        .map_err(|error| Error::msg(format!("{} phase failed: {}", phase, error)))
+    log(&format!("==> {} phase in {}", phase, cwd.display()));
+    let started = std::time::Instant::now();
+    let result = shell::run_shell_streaming(&script, &env, cwd, &mut *log);
+    let elapsed = started.elapsed();
+    match &result {
+        Ok(()) => log(&format!(
+            "<== {} phase finished in {:.1}s",
+            phase,
+            elapsed.as_secs_f64()
+        )),
+        Err(_) => log(&format!(
+            "<== {} phase failed after {:.1}s",
+            phase,
+            elapsed.as_secs_f64()
+        )),
+    }
+    result.map_err(|error| Error::msg(format!("{} phase failed: {}", phase, error)))
 }
 
 fn create_package<F>(
@@ -342,12 +412,18 @@ where
         util::copy_dir_all(&port.licenses_dir, &target)?;
     }
 
+    log(&format!(
+        "packaging {} from {}",
+        package.versioned_name(),
+        install_dir.display()
+    ));
     let package_info = package.render_package_info(&port.config, recipe, true);
     util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
 
     policy.check_package_directory(&port.name, package, install_dir)?;
 
     if let Some(mimeset) = port.config.mimeset_command() {
+        log("mimesetting packaged files");
         let mut command = std::process::Command::new(mimeset);
         command
             .arg("--all")
@@ -379,11 +455,12 @@ where
         command.arg(format!("-{}", level));
     }
     command.arg(&output).current_dir(install_dir);
-    log(&format!("creating {}", output.display()));
+    log(&format!("creating package {}", output.display()));
     let result = util::run_capture(&mut command)?;
     if !result.stdout.trim().is_empty() {
         log(result.stdout.trim_end());
     }
+    log(&format!("created {}", package.hpkg_name()));
 
     // Write a sidecar so later dependency resolution does not have to inspect
     // the package itself.
@@ -452,6 +529,7 @@ where
     let package_info = package.render_package_info(&port.config, recipe, false);
     util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
 
+    log(&format!("packaging source {}", package.versioned_name()));
     let output = port.hpkg_dir.join(package.hpkg_name());
     let package_command = port
         .config
@@ -492,7 +570,7 @@ where
         fs::copy(&source, &target)?;
         fs::remove_file(&source)
     })?;
-    log(&format!("grabbed {}", target.display()));
+    log(&format!("stored package {}", target.display()));
     Ok(target)
 }
 

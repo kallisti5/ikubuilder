@@ -1,5 +1,6 @@
 //! Implementations of the CLI subcommands.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -25,6 +26,7 @@ struct Context {
     config: Config,
     repository: Repository,
     strict: bool,
+    jobs: usize,
 }
 
 impl Context {
@@ -58,6 +60,7 @@ impl Context {
             config,
             repository,
             strict,
+            jobs,
         })
     }
 }
@@ -91,19 +94,44 @@ pub fn build(
     let targets = resolve_targets(&context.repository, &args.ports)?;
 
     let port_ids = if args.no_dependencies {
+        println!(
+            "building {} requested port(s) without dependencies",
+            targets.len()
+        );
         targets
     } else {
         let plan = context
             .repository
             .build_plan(&targets)
             .context("computing build plan")?;
-        for item in &plan {
-            if !item.missing.is_empty() {
-                eprintln!("{}: waiting for {}", item.port_id, item.missing.join(", "));
+        println!("build plan ({} port(s)):", plan.len());
+        for (index, item) in plan.iter().enumerate() {
+            if item.missing.is_empty() {
+                println!("  {}. {} (ready)", index + 1, item.port_id);
+            } else {
+                println!(
+                    "  {}. {} (after: {})",
+                    index + 1,
+                    item.port_id,
+                    item.missing.join(", ")
+                );
             }
         }
         plan.into_iter().map(|item| item.port_id).collect()
     };
+
+    let total = port_ids.len();
+    println!(
+        "building {} port(s) with up to {} parallel job(s) for {}",
+        total,
+        context.jobs,
+        context
+            .config
+            .target_architecture
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| { context.repository.platform.target_architecture.to_string() })
+    );
 
     let build_options = BuildOptions {
         patch: !args.no_patch,
@@ -115,7 +143,7 @@ pub fn build(
         no_git_repo: args.no_git_repo,
     };
 
-    for id in port_ids {
+    for (index, id) in port_ids.into_iter().enumerate() {
         let entry = context
             .repository
             .entry(&id)
@@ -125,20 +153,23 @@ pub fn build(
             .load_port(&entry.name, &entry.version, None)
             .with_context(|| format!("loading {}", id))?;
 
+        let label = port.versioned_name();
+        println!();
         println!("{}", "=".repeat(70));
-        println!("{}::{}", port.category, port.versioned_name());
+        println!("[{}/{}] {}::{}", index + 1, total, port.category, label);
         println!("{}", "=".repeat(70));
-        println!("\t{}", port.recipe_path.display());
+        println!("recipe: {}", port.recipe_path.display());
 
         let mut policy = Policy::new(context.strict);
         let outputs = build::build_port(&mut port, &build_options, &mut policy, |line| {
-            println!("{}", line);
+            println!("[{}] {}", label, line);
+            let _ = std::io::stdout().flush();
         })
         .with_context(|| format!("building {}", id))?;
 
         policy.report();
         for output in outputs {
-            println!("package: {}", output.display());
+            println!("[{}] package: {}", label, output.display());
         }
     }
 

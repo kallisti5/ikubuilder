@@ -386,6 +386,7 @@ struct LogForwarder {
     job_id: Uuid,
     sequence: u64,
     buffer: Vec<String>,
+    last_flush: std::time::Instant,
 }
 
 impl LogForwarder {
@@ -395,13 +396,14 @@ impl LogForwarder {
             job_id,
             sequence: 0,
             buffer: Vec::new(),
+            last_flush: std::time::Instant::now(),
         }
     }
 
     fn push(&mut self, line: &str) {
         tracing::info!("{}", line);
         self.buffer.push(line.to_string());
-        if self.buffer.len() >= 50 {
+        if self.buffer.len() >= 20 || self.last_flush.elapsed() >= Duration::from_secs(2) {
             self.flush();
         }
     }
@@ -422,6 +424,7 @@ impl LogForwarder {
         {
             tracing::warn!("failed to forward build log: {:#}", error);
         }
+        self.last_flush = std::time::Instant::now();
     }
 }
 
