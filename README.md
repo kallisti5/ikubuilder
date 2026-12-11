@@ -26,6 +26,9 @@ script" buildmaster with a real long-running server.
   sources and the build pipeline are separate, testable modules.
 * **Persistent recipe cache.** The first scan of `haikuports` takes ~70 seconds;
   subsequent scans take a couple of seconds even for thousands of recipes.
+* **Haiku chroot sandbox.** `BUILD`/`INSTALL`/`TEST` run inside a work-directory
+  chroot with packagefs mounted and the host system packages plus the job's
+  dependency packages activated. `-C/--no-chroot` is available for debugging.
 * **One shared core.** The CLI, the server and the agent are built on the same
   `ikubuilder-core` crate, so planning and building cannot drift apart.
 
@@ -103,11 +106,11 @@ ikubuilder search zlib
 ikubuilder about zlib_ng
 ikubuilder deps zlib_ng
 
-# Build a port and the dependencies that are missing
+# Build the requested port (dependencies are expected to be installed)
 ikubuilder build zlib_ng -j8
 
-# Build only the named port, assuming dependencies are installed
-ikubuilder build zlib_ng --no-dependencies
+# Also build missing dependencies first
+ikubuilder build zlib_ng --all-dependencies -j8
 
 # Validate recipes
 ikubuilder lint
@@ -202,7 +205,8 @@ Implemented today:
 * persistent recipe cache and ports-tree scanning/search
 * dependency planning across recipes, `.DependencyInfo` files and `.hpkg`
   metadata
-* live stage/command output and dependency-planning progress
+* live stage/command output, dependency-planning progress, and a readable list
+  of the packages activated in the build chroot
 * source fetching (`http(s)`, `file://`, git), streaming downloads, SHA-256
   validation, magic-byte archive detection, `#noarchive` sources and patching
 * idempotent patch state: flags and `PATCH_FUNCTION` git tags let reruns reuse
@@ -211,15 +215,18 @@ Implemented today:
   directories, main-source action directory)
 * the build pipeline with a staged install, `package create`, and sidecar
   dependency info
+* a Haiku chroot sandbox: packagefs, bind-mounted `/dev`, an exact recursively
+  resolved package activation set (missing dependencies are fatal), a
+  `/packages` overlay for staged package links, and automatic mount cleanup
 * the buildmaster server, scheduler, lease handling, HTTP API, dashboard and
   pull-based builder agent
 * static musl builds
 
 Not yet implemented (tracked as follow-up work):
 
-* chroot/sandbox isolation for builds (the pipeline is structured so a sandbox
-  provider can wrap it without changing the stages)
 * Haiku build packages as an alternative to the staged install
+* sandbox tuning for cross-repository and secondary-architecture builds
+  (cross-repository builds currently use the staged host environment)
 * repository creation/signing and S3-backed package storage
 * source-package rigging and bootstrap-cycle untangling
 * full policy validation, `why`, `extract-patchset`, and exact CLI parity with

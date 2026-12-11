@@ -4,8 +4,9 @@
 //! tree under the work directory and the recipe's `$prefix` and related
 //! variables are redirected there. This keeps the core build logic independent
 //! of Haiku build packages while still supporting sub-packages, `packageEntries`
-//! and the usual recipe helpers. A sandbox provider can later run the same
-//! pipeline inside a chroot without changing the stages below.
+//! and the usual recipe helpers. On Haiku, a sandbox provider runs the
+//! `BUILD`/`INSTALL`/`TEST` stages inside a packagefs chroot with the system and
+//! dependency packages activated.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +19,7 @@ use crate::package::Package;
 use crate::policy::Policy;
 use crate::port::Port;
 use crate::recipe::{Phase, Recipe};
+use crate::sandbox::Sandbox;
 use crate::shell;
 use crate::source::{self, SourceLayout};
 use crate::util;
@@ -32,6 +34,12 @@ pub struct BuildOptions {
     pub force: bool,
     pub quiet: bool,
     pub no_git_repo: bool,
+    /// Run BUILD/INSTALL/TEST inside a chroot when supported by the platform.
+    pub sandbox: bool,
+    /// Explicit dependency packages (`.hpkg` paths) to activate in the chroot.
+    pub sandbox_packages: Vec<PathBuf>,
+    /// Allow the chroot to use the host network settings.
+    pub allow_network: bool,
 }
 
 impl std::default::Default for BuildOptions {
@@ -44,6 +52,9 @@ impl std::default::Default for BuildOptions {
             force: false,
             quiet: false,
             no_git_repo: false,
+            sandbox: false,
+            sandbox_packages: Vec::new(),
+            allow_network: false,
         }
     }
 }
@@ -82,16 +93,37 @@ impl Staging {
             let package_link = links.join(package.revisioned_name());
             fs::create_dir_all(&package_link)
                 .with_context(|| format!("creating {}", package_link.display()))?;
+
+            // Relative links so the staging tree works both from the host and
+            // from inside the work-directory chroot.
             let self_link = package_link.join(".self");
             let _ = fs::remove_file(&self_link);
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&install_dir, &self_link).with_context(|| {
-                format!(
-                    "symlinking {} -> {}",
-                    self_link.display(),
-                    install_dir.display()
-                )
-            })?;
+            std::os::unix::fs::symlink(
+                Path::new("..").join("..").join(package.revisioned_name()),
+                &self_link,
+            )
+            .with_context(|| format!("symlinking {}", self_link.display()))?;
+
+            // packagefs normally builds `lib~...`, `cmd~...` links from the
+            // package's provides. Mirror those for the staged package so recipe
+            // helpers such as fixLibtoolArchives see the expected layout.
+            for provide in &package.keys.provides {
+                let Some(name) = provide.split_whitespace().next() else {
+                    continue;
+                };
+                let Some((kind, rest)) = name.split_once(':') else {
+                    continue;
+                };
+                if rest.contains('/') {
+                    continue;
+                }
+                let link = package_link.join(format!("{}~{}", kind, rest));
+                let _ = fs::remove_file(&link);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(".self", &link)
+                    .with_context(|| format!("symlinking {}", link.display()))?;
+            }
         }
 
         // The base package link is created by the loop above: the base
@@ -269,6 +301,7 @@ where
                 &variables,
                 &action_dir,
                 options,
+                None,
                 &mut log,
             )?;
 
@@ -287,61 +320,100 @@ where
         log("patching disabled");
     }
 
-    if options.build {
-        if recipe.has_phase(Phase::Build) {
-            if port.check_flag("build", "1") && !options.force {
-                log(
-                    "skipping build: already built in this work directory (use --force to rebuild)",
-                );
+    let sandbox_needed = options.sandbox
+        && (options.build || options.package || options.test)
+        && port.platform.is_haiku();
+    let sandbox = if sandbox_needed {
+        Some(Sandbox::new(
+            port,
+            options.sandbox_packages.clone(),
+            options.allow_network,
+        )?)
+    } else {
+        if options.sandbox && !port.platform.is_haiku() {
+            log("sandbox requested but this platform has no packagefs chroot; using staged build");
+        }
+        None
+    };
+
+    if let Some(sandbox) = &sandbox {
+        if let Err(error) = sandbox.setup(&mut log) {
+            sandbox.cleanup(false, &mut log);
+            return Err(error);
+        }
+    }
+    let sandbox_variables = sandbox
+        .as_ref()
+        .map(|sandbox| sandbox.shell_variables(port, &variables));
+    let phase_variables = sandbox_variables.as_ref().unwrap_or(&variables);
+
+    let phases = (|| -> Result<()> {
+        if options.build {
+            if recipe.has_phase(Phase::Build) {
+                if port.check_flag("build", "1") && !options.force {
+                    log(
+                        "skipping build: already built in this work directory (use --force to rebuild)",
+                    );
+                } else {
+                    run_phase(
+                        port,
+                        Phase::Build,
+                        phase_variables,
+                        &action_dir,
+                        options,
+                        sandbox.as_ref(),
+                        &mut log,
+                    )?;
+                    port.set_flag("build", "1")?;
+                }
             } else {
-                run_phase(
-                    port,
-                    Phase::Build,
-                    &variables,
-                    &action_dir,
-                    options,
-                    &mut log,
-                )?;
-                port.set_flag("build", "1")?;
+                log("no BUILD function; skipping build phase");
             }
         } else {
-            log("no BUILD function; skipping build phase");
+            log("building disabled");
         }
-    } else {
-        log("building disabled");
-    }
 
-    if options.package {
-        if recipe.has_phase(Phase::Install) {
-            run_phase(
-                port,
-                Phase::Install,
-                &variables,
-                &action_dir,
-                options,
-                &mut log,
-            )?;
+        if options.package {
+            if recipe.has_phase(Phase::Install) {
+                run_phase(
+                    port,
+                    Phase::Install,
+                    phase_variables,
+                    &action_dir,
+                    options,
+                    sandbox.as_ref(),
+                    &mut log,
+                )?;
+            } else {
+                log("no INSTALL function; skipping install phase");
+            }
         } else {
-            log("no INSTALL function; skipping install phase");
+            log("packaging disabled");
         }
-    } else {
-        log("packaging disabled");
-    }
 
-    if options.test {
-        if recipe.has_phase(Phase::Test) {
-            run_phase(
-                port,
-                Phase::Test,
-                &variables,
-                &action_dir,
-                options,
-                &mut log,
-            )?;
-        } else {
-            log("no TEST function; skipping test phase");
+        if options.test {
+            if recipe.has_phase(Phase::Test) {
+                run_phase(
+                    port,
+                    Phase::Test,
+                    phase_variables,
+                    &action_dir,
+                    options,
+                    sandbox.as_ref(),
+                    &mut log,
+                )?;
+            } else {
+                log("no TEST function; skipping test phase");
+            }
         }
+
+        Ok(())
+    })();
+
+    if let Some(sandbox) = &sandbox {
+        sandbox.cleanup(phases.is_ok(), &mut log);
     }
+    phases?;
 
     if options.package {
         remove_empty_settings_dirs(port, &staging)?;
@@ -371,6 +443,12 @@ where
             )?;
             outputs.push(move_package(port, &source_package, &mut log)?);
         }
+    }
+
+    if options.package {
+        // Packaging has drained the staged install trees; remove them unless
+        // the user is inspecting a failure (errors return before this point).
+        util::remove_dir_if_exists(&port.packaging_base_dir)?;
     }
 
     log(&format!(
@@ -463,22 +541,42 @@ where
     Ok(())
 }
 
+fn inner_sandbox_path(path: &Path, root: &Path) -> Result<String> {
+    let path_text = path.display().to_string();
+    let root_text = root.display().to_string();
+    let root_text = root_text.trim_end_matches('/');
+    if path_text == root_text {
+        return Ok("/".to_string());
+    }
+    if let Some(rest) = path_text.strip_prefix(&format!("{}/", root_text)) {
+        return Ok(format!("/{}", rest));
+    }
+    Err(Error::msg(format!(
+        "path {} is outside the sandbox root {}",
+        path.display(),
+        root.display()
+    )))
+}
+
 fn run_phase<F>(
     port: &Port,
     phase: Phase,
     variables: &BTreeMap<String, String>,
     cwd: &Path,
     options: &BuildOptions,
+    sandbox: Option<&Sandbox>,
     log: &mut F,
 ) -> Result<()>
 where
     F: FnMut(&str),
 {
     let mut vars = variables.clone();
-    vars.insert(
-        "fileToParse".into(),
-        port.prepared_recipe_file.display().to_string(),
-    );
+    let file_to_parse = if sandbox.is_some() {
+        "/port.recipe".to_string()
+    } else {
+        port.prepared_recipe_file.display().to_string()
+    };
+    vars.insert("fileToParse".into(), file_to_parse);
     vars.insert("recipeAction".into(), phase.as_str().to_string());
     if options.quiet {
         vars.insert("quiet".into(), "1".into());
@@ -508,9 +606,22 @@ where
     }
     let env = shell::shell_env(&extra_env);
 
-    log(&format!("==> {} phase in {}", phase, cwd.display()));
+    let inner_cwd = if let Some(sandbox) = sandbox {
+        Some(inner_sandbox_path(cwd, &sandbox.root)?)
+    } else {
+        None
+    };
+    let display_cwd = inner_cwd
+        .clone()
+        .unwrap_or_else(|| cwd.display().to_string());
+
+    log(&format!("==> {} phase in {}", phase, display_cwd));
     let started = std::time::Instant::now();
-    let result = shell::run_shell_streaming(&script, &env, cwd, &mut *log);
+    let result = if let (Some(sandbox), Some(inner_cwd)) = (sandbox, inner_cwd.as_deref()) {
+        sandbox.run_phase(&script, &env, inner_cwd, &mut *log)
+    } else {
+        shell::run_shell_streaming(&script, &env, cwd, &mut *log)
+    };
     let elapsed = started.elapsed();
     match &result {
         Ok(()) => log(&format!(
@@ -735,4 +846,25 @@ pub fn check_build_environment(config: &Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_paths_are_relative_to_the_work_directory() {
+        let root = Path::new("/work-port-1.0");
+        assert_eq!(
+            inner_sandbox_path(Path::new("/work-port-1.0/sources/port"), root).unwrap(),
+            "/sources/port"
+        );
+        assert_eq!(inner_sandbox_path(root, root).unwrap(), "/");
+    }
+
+    #[test]
+    fn paths_outside_the_sandbox_are_rejected() {
+        let root = Path::new("/work-port-1.0");
+        assert!(inner_sandbox_path(Path::new("/somewhere/else"), root).is_err());
+    }
 }

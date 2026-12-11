@@ -88,6 +88,12 @@ ikubuilder-builder \
   --label ssd
 ```
 
+On Haiku the agent runs `BUILD`/`INSTALL`/`TEST` inside a work-directory chroot
+with packagefs and the job's exact recursive dependency set activated. Missing
+dependencies are fatal and fail the job before any build phase starts. The agent
+therefore needs root privileges to run `chroot`, `mount` and `unmount`. Pass
+`--no-chroot` for debugging when the sandbox is not desired.
+
 The agent:
 
 1. registers (or re-registers) and receives a builder ID;

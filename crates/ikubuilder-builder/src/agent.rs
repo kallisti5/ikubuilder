@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use ikubuilder_core::architecture::Arch;
 use ikubuilder_core::build::{self, BuildOptions};
-use ikubuilder_core::config::Config;
+use ikubuilder_core::config::{AllowNetwork, Config};
 use ikubuilder_core::platform::Platform;
 use ikubuilder_core::policy::Policy;
 use ikubuilder_core::port::PortOptions;
@@ -37,6 +37,7 @@ pub struct AgentConfig {
     pub once: bool,
     pub poll_interval: Duration,
     pub labels: Vec<String>,
+    pub sandbox: bool,
 }
 
 /// Run the agent loop.
@@ -267,7 +268,7 @@ fn run_build(
     log: &mut LogForwarder,
 ) -> Result<Vec<PathBuf>> {
     sync_ports_tree(&config.tree_path, job.spec.tree_revision.as_deref(), log)?;
-    download_dependencies(client, job, config, log)?;
+    download_dependencies(client, job, config, platform, log)?;
 
     let repository = Repository::scan(
         config.clone(),
@@ -284,8 +285,25 @@ fn run_build(
         .load_port(&job.spec.port_name, &job.spec.version, secondary)
         .with_context(|| format!("loading port {}", job.spec.port_id))?;
 
+    let sandbox = args.sandbox && platform.is_haiku() && !config.is_cross_build_repository;
+    let sandbox_packages = if sandbox {
+        log.push("resolving sandbox package set...");
+        port.parse()
+            .with_context(|| format!("parsing {}", job.spec.port_id))?;
+        repository
+            .activation_packages_with_progress(&port, false, &mut |message| log.push(message))
+            .with_context(|| format!("resolving sandbox packages for {}", job.spec.port_id))?
+    } else {
+        Vec::new()
+    };
+
     let mut policy = Policy::new(false);
-    let options = BuildOptions::default();
+    let options = BuildOptions {
+        sandbox,
+        sandbox_packages,
+        allow_network: config.allow_network_in_chroot == AllowNetwork::Yes,
+        ..BuildOptions::default()
+    };
     let outputs = build::build_port(&mut port, &options, &mut policy, |line| log.push(line))?;
     Ok(outputs)
 }
@@ -322,6 +340,7 @@ fn download_dependencies(
     client: &Client,
     job: &BuildJob,
     config: &Config,
+    platform: &Platform,
     log: &mut LogForwarder,
 ) -> Result<()> {
     let total = job.spec.dependencies.len();
@@ -344,6 +363,18 @@ fn download_dependencies(
                 dependency.hpkg_name
             ));
             continue;
+        }
+        if let Ok(system_directory) = platform.find_directory("B_SYSTEM_PACKAGES_DIRECTORY") {
+            if system_directory.join(&dependency.hpkg_name).is_file() {
+                cached += 1;
+                log.push(&format!(
+                    "dependency {}/{} using system package: {}",
+                    index + 1,
+                    total,
+                    dependency.hpkg_name
+                ));
+                continue;
+            }
         }
         log.push(&format!(
             "dependency {}/{}: downloading {}",

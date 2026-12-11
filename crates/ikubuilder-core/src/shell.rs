@@ -73,22 +73,36 @@ pub fn run_shell_streaming<F>(
     script: &str,
     env: &[(String, String)],
     cwd: impl AsRef<Path>,
-    mut on_line: F,
+    on_line: F,
 ) -> Result<()>
 where
     F: FnMut(&str),
 {
     let cwd = cwd.as_ref();
-    let mut child = Command::new("bash")
+    let mut command = Command::new("bash");
+    command
         .arg("-c")
         .arg(script)
         .current_dir(cwd)
         .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    run_command_streaming(command, on_line)
+        .with_context(|| format!("running shell script in {}", cwd.display()))
+}
+
+/// Spawn a pre-configured command and forward its stdout/stderr live.
+///
+/// The caller is responsible for working directory, environment and any
+/// `pre_exec` setup (for example entering a chroot).
+pub fn run_command_streaming<F>(mut command: Command, mut on_line: F) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning shell script in {}", cwd.display()))?;
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("spawning command")?;
 
     // Forward stdout and stderr live while the child runs. Two reader threads
     // feed a channel; the caller's callback runs on this thread, preserving the
@@ -107,13 +121,13 @@ where
         on_line(&line);
     }
 
-    let status = child.wait().context("waiting for shell script")?;
+    let status = child.wait().context("waiting for command")?;
     let _ = out_thread.join();
     let _ = err_thread.join();
 
     if !status.success() {
         return Err(Error::Message(format!(
-            "recipe action failed with status {}",
+            "command failed with status {}",
             status
         )));
     }

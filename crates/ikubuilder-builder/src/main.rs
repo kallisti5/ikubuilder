@@ -64,6 +64,10 @@ struct Args {
     /// Labels advertised to the buildmaster (repeatable).
     #[arg(long = "label")]
     labels: Vec<String>,
+
+    /// Build without the Haiku chroot sandbox (debugging only).
+    #[arg(short = 'C', long)]
+    no_chroot: bool,
 }
 
 fn main() -> Result<()> {
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
         once: args.once,
         poll_interval: Duration::from_secs(args.poll_interval),
         labels: args.labels,
+        sandbox: !args.no_chroot,
     };
 
     agent::run(config)

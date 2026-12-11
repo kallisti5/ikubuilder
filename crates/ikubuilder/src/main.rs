@@ -92,7 +92,15 @@ struct BuildArgs {
     #[arg(long)]
     no_git_repo: bool,
 
-    /// Build only the specified ports, not their dependencies.
+    /// Build without the Haiku chroot sandbox (debugging only).
+    #[arg(short = 'C', long)]
+    no_chroot: bool,
+
+    /// Build missing dependencies before the requested ports.
+    #[arg(long)]
+    all_dependencies: bool,
+
+    /// Explicitly build only the specified ports (the default).
     #[arg(long)]
     no_dependencies: bool,
 

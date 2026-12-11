@@ -342,10 +342,11 @@ impl<'a> BuildGraph<'a> {
     pub fn resolve(&self, targets: &[String]) -> Result<Vec<BuildPlanItem>> {
         let mut resolved = Vec::new();
         let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
+        let mut stack: Vec<String> = Vec::new();
 
         for target in targets {
             let port_id = self.resolve_port_id(target)?;
-            self.visit(&port_id, true, &mut state, &mut resolved)?;
+            self.visit(&port_id, true, &mut state, &mut stack, &mut resolved)?;
         }
 
         Ok(resolved)
@@ -373,19 +374,23 @@ impl<'a> BuildGraph<'a> {
         port_id: &str,
         is_root: bool,
         state: &mut BTreeMap<String, VisitState>,
+        stack: &mut Vec<String>,
         resolved: &mut Vec<BuildPlanItem>,
     ) -> Result<()> {
         match state.get(port_id) {
             Some(VisitState::Done) => return Ok(()),
             Some(VisitState::Visiting) => {
-                return Err(Error::Resolution(format!(
-                    "circular dependency involving port '{}'",
-                    port_id
-                )))
+                let mut chain = stack.join(" -> ");
+                if !chain.is_empty() {
+                    chain.push_str(" -> ");
+                }
+                chain.push_str(port_id);
+                return Err(Error::Resolution(format!("circular dependency: {}", chain)));
             }
             None => {}
         }
         state.insert(port_id.to_string(), VisitState::Visiting);
+        stack.push(port_id.to_string());
 
         let position = *self
             .port_by_id
@@ -433,7 +438,7 @@ impl<'a> BuildGraph<'a> {
                     continue;
                 }
                 if let Some(provider_port_id) = &provider.port_id {
-                    self.visit(provider_port_id, false, state, resolved)?;
+                    self.visit(provider_port_id, false, state, stack, resolved)?;
                     missing.insert(provider.versioned_name());
                 } else {
                     // A record without a port cannot be built.
@@ -473,6 +478,7 @@ impl<'a> BuildGraph<'a> {
         });
 
         state.insert(port_id.to_string(), VisitState::Done);
+        stack.pop();
         Ok(())
     }
 

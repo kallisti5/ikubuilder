@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive", "env"] }
 # pure-Rust and static-build friendly.
 ureq = { version = "=3.5.0", features = ["json"] }
 sha2 = "0.10"
+libc = "0.2"
 walkdir = "2"
 regex = "1"
 tokio = { version = "1", features = [

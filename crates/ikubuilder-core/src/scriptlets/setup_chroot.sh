@@ -18,7 +18,8 @@ mkdir -p \
 
 ln -sfn /boot/system system
 ln -sfn /boot/system/bin bin
-ln -sfn /boot/system/package-links packages
+rm -rf packages
+mkdir -p packages
 ln -sfn /boot/system/cache/tmp tmp
 ln -sfn /boot/system/settings/etc etc
 ln -sfn /boot/system/var var

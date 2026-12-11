@@ -117,10 +117,9 @@ and reuse the existing tree. If `PATCH()` is re-run after a partial failure, the
 tree is reset to the local-patched commit first, so reversed-patch failures do
 not occur. `--force` discards the state and reapplies from a fresh unpack.
 
-### Staged install
+### Staged install and chroot sandbox
 
-HaikuPorter uses build packages and a packagefs chroot so that `$prefix` points
-at a real install tree. `ikubuilder` currently uses a *staged install*:
+`ikubuilder` uses a *staged install* for the package's own files:
 
 * each package receives a private directory under `work-<name>-<version>/packaging`;
 * `$prefix`, `$libDir`, `$includeDir`, ... are redirected into that tree;
@@ -128,9 +127,37 @@ at a real install tree. `ikubuilder` currently uses a *staged install*:
   `packageEntries`, `getPackagePrefix` and the usual recipe helpers work;
 * `package create` runs on the staged directory.
 
-This keeps the pipeline usable without build packages and gives a natural place
-to insert a sandbox provider later. That provider will run the same stages in a
-chroot/packagefs and only change how the environment is prepared and entered.
+On Haiku, `BUILD`/`INSTALL`/`TEST` run inside a chroot rooted at the port's work
+directory (`sandbox.rs`):
+
+* the embedded `setup_chroot.sh` creates the chroot skeleton, symlinks the
+  resolved activation package set into `boot/system/packages`, bind-mounts
+  `/dev`, and mounts packagefs on `boot/system`;
+* the activation set is computed by `Repository::activation_packages`: it starts
+  from build requirements, build prerequisites, runtime requirements and
+  scriptlet prerequisites, then recursively follows the runtime requirements of
+  every selected package. Only on-disk packages are activated; an unavailable
+  requirement is a hard error that stops the build before the sandbox starts.
+  A previously built copy of the port itself is never used to satisfy its own
+  tools;
+* the chrooted process is started with `Command::pre_exec` calling
+  `libc::chroot` before `exec`-ing `/bin/bash`, so the agent's worker threads are
+  never used after `fork`;
+* inside the chroot a writable `/packages` overlay combines the packagefs links
+  with the staged package links, including generated `lib~`/`cmd~` provide links;
+* `$prefix` is `/packages/<revisioned-name>/.self`, which resolves through the
+  overlay to the staged install tree;
+* after the phases, `cleanup_chroot.sh` unmounts `/dev` and `boot/system` and
+  removes the chroot; package creation happens outside the chroot from the
+  staged tree, which is then removed.
+
+`-C/--no-chroot` skips the sandbox for debugging. Cross-repository builds
+currently use the staged host environment rather than a chroot.
+
+A plain `ikubuilder build <port>` builds only the requested port against the
+installed system packages. `--all-dependencies` additionally computes a build
+plan and builds missing ports first. That planning mode can encounter dependency
+cycles on a minimal host; the default single-port build is unaffected.
 
 Native Haiku builds also apply a few compatibility defaults that modern
 toolchains require:
@@ -237,7 +264,9 @@ print a clean `ikubuilder: ...` message.
 
 ## Extension points
 
-* **Sandbox provider** — wrap `build_port` stages in a chroot/packagefs.
+* **Build packages** — use Haiku build packages instead of the staged install.
+* **Secondary/cross sandbox support** — tune package activation and tool paths
+  for secondary and cross-repository builds.
 * **Repository publishing** — add `package_repo create` and signing to the
   server's repository mode.
 * **Storage backend** — replace the local package directory with an S3-compatible

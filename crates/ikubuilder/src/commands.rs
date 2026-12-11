@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{bail, Context as _, Result};
 use ikubuilder_core::build::{self, BuildOptions};
-use ikubuilder_core::config::Config;
+use ikubuilder_core::config::{AllowNetwork, Config};
 use ikubuilder_core::package::PackageType;
 use ikubuilder_core::platform::Platform;
 use ikubuilder_core::policy::Policy;
@@ -99,9 +99,10 @@ pub fn build(
 
     let targets = resolve_targets(&context.repository, &args.ports)?;
 
-    let port_ids = if args.no_dependencies {
+    let build_dependencies = args.all_dependencies && !args.no_dependencies;
+    let port_ids = if !build_dependencies {
         println!(
-            "building {} requested port(s) without dependencies",
+            "building {} requested port(s) only (use --all-dependencies to build missing dependencies)",
             targets.len()
         );
         targets
@@ -143,7 +144,11 @@ pub fn build(
             .unwrap_or_else(|| { context.repository.platform.target_architecture.to_string() })
     );
 
-    let build_options = BuildOptions {
+    let use_sandbox = !args.no_chroot
+        && context.repository.platform.is_haiku()
+        && !context.config.is_cross_build_repository;
+    let allow_network = context.config.allow_network_in_chroot == AllowNetwork::Yes;
+    let base_options = BuildOptions {
         patch: !args.no_patch,
         build: !args.no_build,
         package: !args.no_package && !args.no_build,
@@ -151,6 +156,9 @@ pub fn build(
         force: args.force,
         quiet,
         no_git_repo: args.no_git_repo,
+        sandbox: use_sandbox,
+        sandbox_packages: Vec::new(),
+        allow_network,
     };
 
     for (index, id) in port_ids.into_iter().enumerate() {
@@ -170,6 +178,18 @@ pub fn build(
         println!("{}", "=".repeat(70));
         println!("recipe: {}", port.recipe_path.display());
 
+        let mut build_options = base_options.clone();
+        if build_options.sandbox {
+            println!("[{}] resolving sandbox package set...", label);
+            port.parse().with_context(|| format!("parsing {}", id))?;
+            build_options.sandbox_packages = context
+                .repository
+                .activation_packages_with_progress(&port, build_options.test, &mut |message| {
+                    progress(message)
+                })
+                .with_context(|| format!("resolving sandbox packages for {}", id))?;
+        }
+
         let mut policy = Policy::new(context.strict);
         let outputs = build::build_port(&mut port, &build_options, &mut policy, |line| {
             println!("[{}] {}", label, line);
@@ -181,6 +201,10 @@ pub fn build(
         for output in outputs {
             println!("[{}] package: {}", label, output.display());
         }
+
+        // Later ports in this run must see packages just built here when the
+        // sandbox activation set is resolved.
+        context.repository.invalidate_present_cache();
     }
 
     Ok(())

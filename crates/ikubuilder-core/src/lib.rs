@@ -27,6 +27,7 @@ pub mod port;
 pub mod recipe;
 pub mod recipe_parser;
 pub mod repository;
+pub mod sandbox;
 pub mod scriptlets;
 pub mod shell;
 pub mod source;

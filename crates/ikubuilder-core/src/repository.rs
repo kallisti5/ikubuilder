@@ -1,6 +1,6 @@
 //! A ports tree: scanning, querying and build planning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,12 +12,13 @@ use crate::architecture::Arch;
 use crate::config::Config;
 use crate::dependency::{
     present_records, read_hpkg_record, versioned_name_from_hpkg, BuildGraph, BuildPlanItem,
-    PackageRecord,
+    PackageRecord, ProvidesIndex, Resolvable, ResolvableExpression,
 };
 use crate::error::{Context, Error, Result};
 use crate::platform::Platform;
 use crate::port::{Port, PortOptions};
 use crate::recipe::Recipe;
+use crate::scriptlets;
 use crate::util;
 use crate::version::version_cmp;
 
@@ -472,6 +473,12 @@ impl Repository {
         available
     }
 
+    /// Drop cached package-presence information after new packages have been
+    /// added to the packages directory.
+    pub fn invalidate_present_cache(&self) {
+        *self.present_cache.lock().expect("present cache poisoned") = None;
+    }
+
     /// Extra records from `.DependencyInfo` files and existing packages.
     pub fn present_records(&self) -> Vec<PackageRecord> {
         self.present_records_with_progress(&mut |_| {})
@@ -504,15 +511,34 @@ impl Repository {
             }
         }
 
+        // Only sidecars with a matching `.hpkg` on disk may count as present.
+        // Otherwise a stale `.DependencyInfo` (for example a removed devel
+        // package) would hide the need to build a missing dependency.
+        let mut hpkg_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for directory in &directories {
+            collect_hpkg_paths(directory, &mut hpkg_paths);
+        }
+
         let mut by_name: BTreeMap<String, PackageRecord> = BTreeMap::new();
+        let mut stale_sidecars = 0usize;
         for directory in &directories {
             progress(&format!(
                 "reading dependency info from {}",
                 directory.display()
             ));
             for record in present_records(directory) {
+                if !hpkg_paths.contains_key(&record.versioned_name()) {
+                    stale_sidecars += 1;
+                    continue;
+                }
                 by_name.entry(record.versioned_name()).or_insert(record);
             }
+        }
+        if stale_sidecars > 0 {
+            progress(&format!(
+                "ignored {} dependency-info file(s) with no matching package",
+                stale_sidecars
+            ));
         }
 
         // Existing packages may not have a `.DependencyInfo` sidecar (for
@@ -549,6 +575,220 @@ impl Repository {
         ));
         *self.present_cache.lock().expect("present cache poisoned") = Some(records.clone());
         records
+    }
+
+    /// Resolve the exact package set the sandbox must activate for a port.
+    ///
+    /// This starts from the port's build requirements, prerequisites, runtime
+    /// requirements and scriptlet prerequisites, then follows the runtime
+    /// requirements of every selected package. Unlike the buildmaster plan it
+    /// only considers packages that are actually present on this machine, which
+    /// is what packagefs must activate for the build.
+    pub fn activation_packages(&self, port: &Port, include_test: bool) -> Result<Vec<PathBuf>> {
+        self.activation_packages_with_progress(port, include_test, &mut |_| {})
+    }
+
+    /// Like [`activation_packages`], but reports skipped packages through the
+    /// progress callback.
+    pub fn activation_packages_with_progress<F>(
+        &self,
+        port: &Port,
+        include_test: bool,
+        progress: &mut F,
+    ) -> Result<Vec<PathBuf>>
+    where
+        F: FnMut(&str),
+    {
+        let system_directory = self
+            .platform
+            .find_directory("B_SYSTEM_PACKAGES_DIRECTORY")
+            .ok();
+        let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        // Prefer the installed system copy when the same version is also
+        // present in the package work directory.
+        collect_hpkg_paths(&self.config.packages_path, &mut paths);
+        if let Some(system_directory) = &system_directory {
+            collect_hpkg_paths(system_directory, &mut paths);
+        }
+
+        // A previously built copy of the port itself must not satisfy its own
+        // build tools; use the system-provided package instead.
+        let own_package_names: BTreeSet<String> = port
+            .packages
+            .iter()
+            .map(|package| package.name.clone())
+            .collect();
+
+        let records = self.present_records();
+        let mut index = ProvidesIndex::new();
+        for record in &records {
+            if record.is_source() {
+                continue;
+            }
+            // Stale `.DependencyInfo` files may describe packages that are no
+            // longer on disk; packagefs can only activate real `.hpkg` files.
+            let Some(path) = self.record_package_path(record, &paths, system_directory.as_deref())
+            else {
+                continue;
+            };
+            if own_package_names.contains(&record.name)
+                && path.starts_with(&self.config.packages_path)
+            {
+                continue;
+            }
+            index.add(record.clone());
+        }
+
+        // Requirements that are satisfied by one of the port's own packages
+        // must not pull in an already-installed copy of the port itself.
+        let mut own_names: BTreeSet<String> = BTreeSet::new();
+        for package in &port.packages {
+            own_names.insert(package.name.clone());
+            for provide in &package.keys.provides {
+                own_names.insert(Resolvable::parse(provide).name);
+            }
+        }
+
+        // (expression, skip-if-provided-by-this-port, required-by). Build
+        // tools and scriptlet prerequisites must still resolve even when the
+        // port itself provides them (for example, building bash needs a host
+        // `cmd:bash`); only runtime sub-package self-references are skipped.
+        let root_name = port.versioned_name();
+        let mut queue: VecDeque<(ResolvableExpression, bool, String)> = VecDeque::new();
+        // packagefs needs the base system package even if a recipe does not
+        // list it explicitly.
+        queue.push_back((
+            ResolvableExpression::parse("haiku", false),
+            false,
+            root_name.clone(),
+        ));
+
+        for package in &port.packages {
+            if package.is_source() {
+                continue;
+            }
+            for requirement in package
+                .keys
+                .build_requires
+                .iter()
+                .chain(package.keys.build_prerequires.iter())
+            {
+                queue.push_back((
+                    ResolvableExpression::parse(requirement, false),
+                    false,
+                    root_name.clone(),
+                ));
+            }
+            for requirement in &package.keys.requires {
+                queue.push_back((
+                    ResolvableExpression::parse(requirement, false),
+                    true,
+                    root_name.clone(),
+                ));
+            }
+            if include_test {
+                for requirement in &package.keys.test_requires {
+                    queue.push_back((
+                        ResolvableExpression::parse(requirement, false),
+                        false,
+                        root_name.clone(),
+                    ));
+                }
+            }
+        }
+
+        let triple_name = if self.config.is_cross_build_repository && !port.name.contains("_cross_")
+        {
+            port.effective_target_architecture.triple_as_name()
+        } else {
+            None
+        };
+        for requirement in scriptlets::scriptlet_prerequirements(triple_name.as_deref()) {
+            queue.push_back((
+                ResolvableExpression::parse(&requirement, false),
+                false,
+                root_name.clone(),
+            ));
+        }
+
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut result: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut missing: BTreeSet<String> = BTreeSet::new();
+        while let Some((expression, skip_own, required_by)) = queue.pop_front() {
+            if expression.name.is_empty() || (skip_own && own_names.contains(&expression.name)) {
+                continue;
+            }
+            let Some(record) = index.find(&expression) else {
+                missing.insert(format!("{} (required by {})", expression, required_by));
+                continue;
+            };
+            let Some(path) = self.record_package_path(&record, &paths, system_directory.as_deref())
+            else {
+                missing.insert(format!(
+                    "{} (provider {} is not on disk, required by {})",
+                    expression,
+                    record.versioned_name(),
+                    required_by
+                ));
+                continue;
+            };
+            let key = record
+                .hpkg_name
+                .clone()
+                .unwrap_or_else(|| record.versioned_name());
+            if !visited.insert(key) {
+                continue;
+            }
+            result.insert(path);
+            for requirement in &record.requires {
+                queue.push_back((
+                    ResolvableExpression::parse(requirement, false),
+                    true,
+                    record.versioned_name(),
+                ));
+            }
+        }
+
+        if !missing.is_empty() {
+            return Err(Error::Resolution(format!(
+                "missing sandbox dependencies for {}:\n  {}",
+                port.versioned_name(),
+                missing.into_iter().collect::<Vec<_>>().join("\n  ")
+            )));
+        }
+        if result.is_empty() {
+            return Err(Error::msg(format!(
+                "no sandbox packages resolved for {}",
+                port.versioned_name()
+            )));
+        }
+        progress(&format!(
+            "resolved {} sandbox package(s) for {}",
+            result.len(),
+            port.versioned_name()
+        ));
+        Ok(result.into_iter().collect())
+    }
+
+    fn record_package_path(
+        &self,
+        record: &PackageRecord,
+        paths: &BTreeMap<String, PathBuf>,
+        system_directory: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(hpkg_name) = &record.hpkg_name {
+            if let Some(system_directory) = system_directory {
+                let system = system_directory.join(hpkg_name);
+                if system.is_file() {
+                    return Some(system);
+                }
+            }
+            let downloaded = self.config.packages_path.join(hpkg_name);
+            if downloaded.is_file() {
+                return Some(downloaded);
+            }
+        }
+        paths.get(&record.versioned_name()).cloned()
     }
 
     /// Compute an ordered build plan for the given targets.
@@ -644,6 +884,21 @@ fn split_recipe_filename(path: &Path) -> Option<(String, String)> {
         return None;
     }
     Some((name.to_string(), version.to_string()))
+}
+
+fn collect_hpkg_paths(directory: &Path, paths: &mut BTreeMap<String, PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".hpkg") {
+            continue;
+        }
+        if let Some(versioned) = versioned_name_from_hpkg(&name) {
+            paths.insert(versioned, entry.path());
+        }
+    }
 }
 
 fn collect_packages(directory: &Path, available: &mut BTreeSet<String>) {

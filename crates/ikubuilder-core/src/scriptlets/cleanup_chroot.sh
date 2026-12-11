@@ -50,13 +50,14 @@ checkedUnmount boot/system
 # wipe files and directories if it is ok to do so
 if [[ $buildOk ]]; then
 	echo "cleaning chroot folder"
+	# Keep `packaging` for the staged package creation that happens after
+	# the chroot exits; ikubuilder removes it once packages are created.
 	rm -rf \
 		boot \
 		build-packages \
 		dev \
 		dummy-prefix \
 		packages \
-		packaging \
 		repository
 	rm -f \
 		.PackageInfo \
