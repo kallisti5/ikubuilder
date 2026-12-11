@@ -1,0 +1,481 @@
+//! Implementations of the CLI subcommands.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{bail, Context as _, Result};
+use ikubuilder_core::build::{self, BuildOptions};
+use ikubuilder_core::config::Config;
+use ikubuilder_core::package::PackageType;
+use ikubuilder_core::platform::Platform;
+use ikubuilder_core::policy::Policy;
+use ikubuilder_core::port::PortOptions;
+use ikubuilder_core::repository::Repository;
+use ikubuilder_core::source::{self, SourceLayout};
+use ikubuilder_core::util;
+
+use crate::{
+    AboutArgs, BuildArgs, DepsArgs, FilesArgs, LintArgs, ListArgs, PackagesArgs, PortArg,
+    SearchArgs,
+};
+
+const HAIKUPORTS_URL: &str = "https://github.com/haikuports/haikuports";
+
+/// Print a planner progress message and flush so it appears immediately.
+fn progress(message: &str) {
+    println!("  {}", message);
+    let _ = std::io::stdout().flush();
+}
+
+struct Context {
+    config: Config,
+    repository: Repository,
+    strict: bool,
+    jobs: usize,
+}
+
+impl Context {
+    fn load(
+        config_path: Option<PathBuf>,
+        ports_tree: Option<PathBuf>,
+        jobs: Option<usize>,
+        quiet: bool,
+        strict: bool,
+        create_source_packages: Option<bool>,
+    ) -> Result<Self> {
+        let mut config = Config::load(config_path.as_deref()).context("loading configuration")?;
+        if let Some(tree) = ports_tree {
+            config.tree_path = tree;
+        }
+        if let Some(create) = create_source_packages {
+            config.create_source_packages = create;
+        }
+
+        let platform = Platform::detect(&config, false)?;
+        let jobs = jobs.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+        });
+        let options = PortOptions { jobs, quiet };
+        let repository =
+            Repository::scan(config.clone(), platform, options).context("scanning ports tree")?;
+
+        Ok(Context {
+            config,
+            repository,
+            strict,
+            jobs,
+        })
+    }
+}
+
+pub fn build(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    quiet: bool,
+    strict: bool,
+    args: BuildArgs,
+) -> Result<()> {
+    let create_source_packages = if args.source_packages {
+        Some(true)
+    } else if args.no_source_packages {
+        Some(false)
+    } else {
+        None
+    };
+
+    let context = Context::load(
+        config,
+        ports_tree,
+        jobs,
+        quiet,
+        strict,
+        create_source_packages,
+    )?;
+    build::check_build_environment(&context.config)?;
+
+    let targets = resolve_targets(&context.repository, &args.ports)?;
+
+    let port_ids = if args.no_dependencies {
+        println!(
+            "building {} requested port(s) without dependencies",
+            targets.len()
+        );
+        targets
+    } else {
+        println!(
+            "resolving build dependencies for {} port(s)...",
+            targets.len()
+        );
+        let plan = context
+            .repository
+            .build_plan_with_progress(&targets, progress)
+            .context("computing build plan")?;
+        println!("build plan ({} port(s)):", plan.len());
+        for (index, item) in plan.iter().enumerate() {
+            if item.missing.is_empty() {
+                println!("  {}. {} (ready)", index + 1, item.port_id);
+            } else {
+                println!(
+                    "  {}. {} (after: {})",
+                    index + 1,
+                    item.port_id,
+                    item.missing.join(", ")
+                );
+            }
+        }
+        plan.into_iter().map(|item| item.port_id).collect()
+    };
+
+    let total = port_ids.len();
+    println!(
+        "building {} port(s) with up to {} parallel job(s) for {}",
+        total,
+        context.jobs,
+        context
+            .config
+            .target_architecture
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| { context.repository.platform.target_architecture.to_string() })
+    );
+
+    let build_options = BuildOptions {
+        patch: !args.no_patch,
+        build: !args.no_build,
+        package: !args.no_package && !args.no_build,
+        test: args.test,
+        force: args.force,
+        quiet,
+        no_git_repo: args.no_git_repo,
+    };
+
+    for (index, id) in port_ids.into_iter().enumerate() {
+        let entry = context
+            .repository
+            .entry(&id)
+            .ok_or_else(|| anyhow::anyhow!("{} not found in tree", id))?;
+        let mut port = context
+            .repository
+            .load_port(&entry.name, &entry.version, None)
+            .with_context(|| format!("loading {}", id))?;
+
+        let label = port.versioned_name();
+        println!();
+        println!("{}", "=".repeat(70));
+        println!("[{}/{}] {}::{}", index + 1, total, port.category, label);
+        println!("{}", "=".repeat(70));
+        println!("recipe: {}", port.recipe_path.display());
+
+        let mut policy = Policy::new(context.strict);
+        let outputs = build::build_port(&mut port, &build_options, &mut policy, |line| {
+            println!("[{}] {}", label, line);
+            let _ = std::io::stdout().flush();
+        })
+        .with_context(|| format!("building {}", id))?;
+
+        policy.report();
+        for output in outputs {
+            println!("[{}] package: {}", label, output.display());
+        }
+    }
+
+    Ok(())
+}
+
+pub fn list(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: ListArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let entries = if args.packages {
+        context
+            .repository
+            .search_packages(None, args.print_filenames)?
+    } else {
+        context.repository.search_ports(None)?
+    };
+    for entry in entries {
+        println!("{}", entry);
+    }
+    Ok(())
+}
+
+pub fn search(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: SearchArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let entries = if args.packages {
+        context
+            .repository
+            .search_packages(Some(&args.pattern), args.print_filenames)?
+    } else {
+        context.repository.search_ports(Some(&args.pattern))?
+    };
+    for entry in entries {
+        println!("{}", entry);
+    }
+    Ok(())
+}
+
+pub fn about(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: AboutArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let id = resolve_target(&context.repository, &args.port)?;
+    let entry = context.repository.entry(&id).unwrap();
+    let mut port = context
+        .repository
+        .load_port(&entry.name, &entry.version, None)?;
+    let recipe = port.parse()?;
+
+    println!("{}", "*".repeat(80));
+    println!("VERSION: {}", port.versioned_name());
+    println!("REVISION: {}", recipe.revision);
+    println!("HOMEPAGE: {}", recipe.base.homepage.join(" "));
+    for package in &port.all_packages {
+        println!("{}", "-".repeat(80));
+        println!("PACKAGE: {}", package.versioned_name());
+        println!("SUMMARY: {}", package.keys.summary);
+        println!(
+            "STATUS: {}",
+            package.status_for(
+                &port.effective_target_architecture,
+                port.secondary_architecture.as_ref()
+            )
+        );
+        println!("ARCHITECTURE: {}", package.architecture);
+        if matches!(package.package_type, PackageType::Source) {
+            continue;
+        }
+    }
+    println!("{}", "*".repeat(80));
+    Ok(())
+}
+
+pub fn deps(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: DepsArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let targets = vec![resolve_target(&context.repository, &args.port)?];
+    println!("resolving build dependencies for {}...", args.port);
+    let plan = context
+        .repository
+        .build_plan_with_progress(&targets, progress)?;
+    println!("build plan ({} ports):", plan.len());
+    for (index, item) in plan.iter().enumerate() {
+        println!("{}. {}", index + 1, item.port_id);
+        if !item.missing.is_empty() {
+            println!("   missing: {}", item.missing.join(", "));
+        }
+        if !item.present.is_empty() {
+            println!("   present: {}", item.present.join(", "));
+        }
+        for artifact in &item.produces {
+            println!("   produces: {}", artifact.hpkg_name);
+        }
+    }
+    Ok(())
+}
+
+pub fn lint(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: LintArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    if let Some(port) = args.port {
+        let id = resolve_target(&context.repository, &port)?;
+        let entry = context.repository.entry(&id).unwrap();
+        match context
+            .repository
+            .load_port(&entry.name, &entry.version, None)
+        {
+            Ok(_) => {
+                println!("{}: ok", id);
+                Ok(())
+            }
+            Err(error) => bail!("{}: {}", id, error),
+        }
+    } else {
+        let failures = context
+            .repository
+            .lint_with_progress(&mut |message| progress(message));
+        for (id, error) in &failures {
+            eprintln!("{}: {}", id, error);
+        }
+        if failures.is_empty() {
+            println!("all recipes are valid");
+            Ok(())
+        } else {
+            bail!("{} recipe(s) failed validation", failures.len())
+        }
+    }
+}
+
+pub fn tree(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    println!("{}", context.config.tree_path.display());
+    Ok(())
+}
+
+pub fn get(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let tree = &context.config.tree_path;
+    if !util::command_available("git") {
+        bail!("git is required to update the ports tree");
+    }
+    if tree.join(".git").is_dir() {
+        println!("updating {}", tree.display());
+        let mut command = Command::new("git");
+        command.arg("-C").arg(tree).args(["pull", "--ff-only"]);
+        let output = util::run_capture(&mut command).map_err(|e| anyhow::anyhow!("{}", e))?;
+        print!("{}", output.stdout);
+        eprint!("{}", output.stderr);
+    } else {
+        println!("cloning {} into {}", HAIKUPORTS_URL, tree.display());
+        if let Some(parent) = tree.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut command = Command::new("git");
+        command
+            .args(["clone", "--depth", "1", HAIKUPORTS_URL])
+            .arg(tree);
+        let output = util::run_capture(&mut command).map_err(|e| anyhow::anyhow!("{}", e))?;
+        print!("{}", output.stdout);
+        eprint!("{}", output.stderr);
+    }
+    Ok(())
+}
+
+pub fn clean(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: PortArg,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let id = resolve_target(&context.repository, &args.port)?;
+    let entry = context.repository.entry(&id).unwrap();
+    let port = context
+        .repository
+        .load_port(&entry.name, &entry.version, None)?;
+    if port.work_dir.exists() {
+        println!("cleaning work directory of {}", port.versioned_name());
+        port.clean_work_directory()?;
+    } else {
+        println!("no work directory for {}", port.versioned_name());
+    }
+    Ok(())
+}
+
+pub fn purge(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: PortArg,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let id = resolve_target(&context.repository, &args.port)?;
+    let entry = context.repository.entry(&id).unwrap();
+    let mut port = context
+        .repository
+        .load_port(&entry.name, &entry.version, None)?;
+    let recipe = port.parse()?.clone();
+    println!("removing sources of {}", port.versioned_name());
+    for spec in &recipe.sources {
+        let layout = SourceLayout::for_port(&port, spec);
+        source::clean(&port, &layout);
+    }
+    port.clean_work_directory()?;
+    Ok(())
+}
+
+pub fn ports_for_files(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: FilesArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    let files: Vec<PathBuf> = args
+        .files
+        .into_iter()
+        .map(|file| {
+            if file.is_absolute() {
+                file
+            } else {
+                context.config.tree_path.join(file)
+            }
+        })
+        .collect();
+    for port in context.repository.ports_for_files(&files)? {
+        println!("{}", port);
+    }
+    Ok(())
+}
+
+pub fn ports_for_packages(
+    config: Option<PathBuf>,
+    ports_tree: Option<PathBuf>,
+    jobs: Option<usize>,
+    args: PackagesArgs,
+) -> Result<()> {
+    let context = Context::load(config, ports_tree, jobs, true, false, None)?;
+    for port in context.repository.ports_for_packages(&args.packages)? {
+        println!("{}", port);
+    }
+    Ok(())
+}
+
+fn resolve_targets(repository: &Repository, specs: &[String]) -> Result<Vec<String>> {
+    specs
+        .iter()
+        .map(|spec| resolve_target(repository, spec))
+        .collect()
+}
+
+fn resolve_target(repository: &Repository, spec: &str) -> Result<String> {
+    if repository.entry(spec).is_some() {
+        return Ok(spec.to_string());
+    }
+    if !repository.versions_for(spec).is_empty() {
+        let version = repository
+            .active_version(spec)
+            .ok_or_else(|| anyhow::anyhow!("no buildable version of {}", spec))?;
+        return Ok(format!("{}-{}", spec, version));
+    }
+    if let Some((name, version)) = spec.rsplit_once('-') {
+        if repository
+            .versions_for(name)
+            .iter()
+            .any(|candidate| candidate == version)
+        {
+            return Ok(spec.to_string());
+        }
+    }
+    bail!("{} not found in tree", spec)
+}

@@ -8,13 +8,13 @@ server never opens SSH connections to them.
 
 ```
                     ┌────────────────────────────┐
-  dashboard / API ─▶│ ikuporter-buildmaster      │
+  dashboard / API ─▶│ ikubuilder-buildmaster      │
   (operators)       │  scheduler + state + HTTP  │
                     └───────────┬────────────────┘
                                 │ pull: claim / log / upload
                  ┌──────────────┼──────────────┐
                  ▼              ▼              ▼
-          ikuporter-builder  ikuporter-builder  ikuporter-builder
+          ikubuilder-builder  ikubuilder-builder  ikubuilder-builder
              (Haiku 1)          (Haiku 2)         (Haiku N)
 ```
 
@@ -32,17 +32,17 @@ The buildmaster needs:
   dependency solving,
 * a system package set (the packages that are always present, such as `haiku`,
   `haiku_devel`, `coreutils`, `cmd:bash`, ...),
-* the static `ikuporter-buildmaster` binary.
+* the static `ikubuilder-buildmaster` binary.
 
 ## Starting the server
 
 ```sh
-ikuporter-buildmaster \
+ikubuilder-buildmaster \
   --config /var/buildmaster/haikuports/haikuports.conf \
   --data-dir /var/buildmaster/state \
   --system-packages-directory /var/buildmaster/system-packages/master \
   --bind 0.0.0.0:8080 \
-  --token-file /run/secrets/ikuporter-token
+  --token-file /run/secrets/ikubuilder-token
 ```
 
 Flags:
@@ -77,10 +77,10 @@ plain files, so they are easy to back up or mount on shared storage.
 ## Registering builders
 
 ```sh
-ikuporter-builder \
+ikubuilder-builder \
   --server https://build.example.com \
   --name haiku-01 \
-  --token-file /run/secrets/ikuporter-token \
+  --token-file /run/secrets/ikubuilder-token \
   --ports-tree /boot/home/haikuports \
   --build-dir /boot/home/builder-work \
   --jobs 8 \
@@ -97,7 +97,7 @@ The agent:
 4. checks out the job's `tree_revision` if the tree is a git checkout;
 5. downloads the dependency `.hpkg` files it needs from
    `/api/v1/packages/<name>` into its build directory;
-6. builds the port in-process with `ikuporter-core`;
+6. builds the port in-process with `ikubuilder-core`;
 7. uploads each resulting `.hpkg`;
 8. reports completion (success/failure) with duration and optional artifact
    metadata.
@@ -168,7 +168,7 @@ in `state.json`.
 
 * Bind to a private interface or put the server behind a TLS-terminating proxy.
 * Set `--token`; all builder endpoints and `POST /api/v1/enqueue` then require
-  `Authorization: Bearer <token>` or `X-Ikuporter-Token`.
+  `Authorization: Bearer <token>` or `X-Ikubuilder-Token`.
 * The dashboard is read-only by default; it prompts for the token before posting
   an enqueue request.
 * Do not expose the package store directly; builders fetch through the
@@ -188,7 +188,7 @@ in `state.json`.
 
 ## Static deployment
 
-`ikuporter-buildmaster` is a static musl binary. It can run in a minimal
+`ikubuilder-buildmaster` is a static musl binary. It can run in a minimal
 container with only the tools it shells out to:
 
 ```sh

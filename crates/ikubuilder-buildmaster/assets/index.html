@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ikubuilder buildmaster</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --panel-2: #1e2230;
+    --border: #2b3040;
+    --text: #d8dce6;
+    --muted: #8b93a7;
+    --accent: #6ea8fe;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em;
+       color: var(--muted); margin: 28px 0 10px; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .sub code { color: var(--accent); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card .num { font-size: 26px; font-weight: 700; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; background: var(--panel-2); }
+  tr:last-child td { border-bottom: none; }
+  .state { font-weight: 700; }
+  .state.succeeded { color: var(--ok); }
+  .state.failed, .state.lost { color: var(--bad); }
+  .state.ready, .state.assigned, .state.running, .state.busy { color: var(--warn); }
+  .state.online { color: var(--ok); }
+  .state.blocked, .state.offline { color: var(--muted); }
+  form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  input, select, button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font: inherit;
+  }
+  input[type=text] { min-width: 260px; }
+  button { cursor: pointer; border-color: #3a4256; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1f3a5f; border-color: #2f5f9f; color: #cfe0ff; }
+  .msg { margin-left: 8px; color: var(--muted); }
+  .err { color: var(--bad); }
+  a { color: var(--accent); }
+  .empty { color: var(--muted); padding: 16px; }
+  .pill { padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>ikubuilder buildmaster</h1>
+  <div class="sub">
+    status <span id="build-status" class="pill">?</span>
+    · tree <code id="tree-head">?</code>
+    · target <code id="target">?</code>
+    · server <code id="version">?</code>
+  </div>
+
+  <div class="cards" id="cards"></div>
+
+  <h2>Enqueue builds</h2>
+  <form id="enqueue">
+    <select id="mode">
+      <option value="ports">ports</option>
+      <option value="everything">everything</option>
+      <option value="changed">changed</option>
+      <option value="repository">repository update</option>
+    </select>
+    <input type="text" id="ports" placeholder="space separated ports (for mode=ports)">
+    <label><input type="checkbox" id="force"> force</label>
+    <input type="password" id="token" placeholder="token (if required)" style="min-width:160px">
+    <button class="primary" type="submit">Enqueue</button>
+    <span class="msg" id="enqueue-msg"></span>
+  </form>
+
+  <h2>Builders</h2>
+  <table>
+    <thead><tr><th>name</th><th>host</th><th>arch</th><th>state</th><th>current job</th><th>ok</th><th>failed</th><th>last seen</th></tr></thead>
+    <tbody id="builders"><tr><td colspan="8" class="empty">no builders registered</td></tr></tbody>
+  </table>
+
+  <h2>Jobs</h2>
+  <table>
+    <thead><tr><th>port</th><th>state</th><th>missing</th><th>attempts</th><th>started</th><th>finished</th><th>log</th><th>error</th></tr></thead>
+    <tbody id="jobs"><tr><td colspan="8" class="empty">no jobs</td></tr></tbody>
+  </table>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function api(path, options = {}) {
+  const token = localStorage.getItem("ikubuilder-token") || "";
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const response = await fetch(path, Object.assign({}, options, { headers }));
+  if (!response.ok) {
+    let message = response.status + " " + response.statusText;
+    try { const body = await response.json(); message = body.error || message; } catch (_) {}
+    throw new Error(message);
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function statePill(state) {
+  const cls = esc(state || "unknown").toLowerCase();
+  return `<span class="state ${cls}">${esc(state)}</span>`;
+}
+
+function time(secs) {
+  if (!secs) return "—";
+  return new Date(secs * 1000).toLocaleTimeString();
+}
+
+function renderCards(counts) {
+  const items = [
+    ["total", counts.total], ["ready", counts.ready], ["building", counts.assigned + counts.running],
+    ["blocked", counts.blocked], ["succeeded", counts.succeeded], ["failed", counts.failed],
+    ["lost", counts.lost],
+  ];
+  $("cards").innerHTML = items.map(([label, num]) =>
+    `<div class="card"><div class="num">${num}</div><div class="label">${label}</div></div>`
+  ).join("");
+}
+
+function renderBuilders(builders) {
+  if (!builders.length) {
+    $("builders").innerHTML = '<tr><td colspan="8" class="empty">no builders registered</td></tr>';
+    return;
+  }
+  $("builders").innerHTML = builders.map((b) => `
+    <tr>
+      <td>${esc(b.name)}</td>
+      <td>${esc(b.hostname || "—")}</td>
+      <td>${esc(b.target_architecture || b.architecture)}</td>
+      <td>${statePill(b.state)}</td>
+      <td>${b.current_job ? `<code>${b.current_job.slice(0, 8)}</code>` : "—"}</td>
+      <td>${b.completed_jobs}</td>
+      <td>${b.failed_jobs}</td>
+      <td>${time(b.last_seen)}</td>
+    </tr>`).join("");
+}
+
+function renderJobs(jobs) {
+  if (!jobs.length) {
+    $("jobs").innerHTML = '<tr><td colspan="8" class="empty">no jobs</td></tr>';
+    return;
+  }
+  $("jobs").innerHTML = jobs.map((j) => `
+    <tr>
+      <td><strong>${esc(j.spec.port_id)}</strong><br><span class="empty">${esc(j.spec.recipe_path)}</span></td>
+      <td>${statePill(j.state)}</td>
+      <td>${j.spec.missing.length ? j.spec.missing.map(esc).join("<br>") : "—"}</td>
+      <td>${j.attempts}</td>
+      <td>${time(j.started_at)}</td>
+      <td>${time(j.finished_at)}</td>
+      <td><a target="_blank" href="/api/v1/jobs/${j.id}/log">log</a></td>
+      <td class="err">${esc(j.error || "")}</td>
+    </tr>`).join("");
+}
+
+async function refresh() {
+  try {
+    const status = await api("/api/v1/status");
+    $("build-status").textContent = status.build_status;
+    $("tree-head").textContent = (status.ports_tree_head || "?").slice(0, 12);
+    $("target").textContent = status.target_architecture;
+    $("version").textContent = status.version;
+    renderCards(status.counts);
+    renderBuilders(status.builders);
+    renderJobs(status.jobs);
+  } catch (error) {
+    $("build-status").textContent = "unreachable";
+    $("build-status").className = "pill err";
+  }
+}
+
+$("enqueue").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = $("token").value.trim();
+  if (token) localStorage.setItem("ikubuilder-token", token);
+  const mode = $("mode").value;
+  const ports = $("ports").value.trim().split(/\s+/).filter(Boolean);
+  const body = { mode, ports, force: $("force").checked };
+  const msg = $("enqueue-msg");
+  msg.textContent = "submitting…";
+  msg.className = "msg";
+  try {
+    const result = await api("/api/v1/enqueue", { method: "POST", body: JSON.stringify(body) });
+    msg.textContent = `queued ${result.jobs} job(s)` +
+      (result.skipped.length ? `, skipped ${result.skipped.length}` : "");
+    refresh();
+  } catch (error) {
+    msg.textContent = error.message;
+    msg.className = "msg err";
+  }
+});
+
+$("token").value = localStorage.getItem("ikubuilder-token") || "";
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

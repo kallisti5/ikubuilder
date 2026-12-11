@@ -1,6 +1,6 @@
-# ikuporter
+# ikubuilder
 
-`ikuporter` is a clean-room Rust reimplementation of
+`ikubuilder` is a clean-room Rust reimplementation of
 [HaikuPorter](https://github.com/haikuports/haikuporter), the tool that fetches,
 patches, builds and packages [HaikuPorts](https://github.com/haikuports/haikuports)
 recipes.
@@ -27,18 +27,18 @@ script" buildmaster with a real long-running server.
 * **Persistent recipe cache.** The first scan of `haikuports` takes ~70 seconds;
   subsequent scans take a couple of seconds even for thousands of recipes.
 * **One shared core.** The CLI, the server and the agent are built on the same
-  `ikuporter-core` crate, so planning and building cannot drift apart.
+  `ikubuilder-core` crate, so planning and building cannot drift apart.
 
 ## Workspace
 
 ```
 crates/
-  ikuporter-core/       recipes, ports, repositories, dependency planning,
+  ikubuilder-core/       recipes, ports, repositories, dependency planning,
                         sources, packaging, the build pipeline
-  ikuporter-protocol/   HTTP wire types shared by server and builders
-  ikuporter/            the `ikuporter` command line tool
-  ikuporter-buildmaster/ the `ikuporter-buildmaster` server
-  ikuporter-builder/    the `ikuporter-builder` agent
+  ikubuilder-protocol/   HTTP wire types shared by server and builders
+  ikubuilder/            the `ikubuilder` command line tool
+  ikubuilder-buildmaster/ the `ikubuilder-buildmaster` server
+  ikubuilder-builder/    the `ikubuilder-builder` agent
 ```
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
@@ -52,9 +52,9 @@ cargo build --release
 
 The binaries are written to `target/release/`:
 
-* `ikuporter`
-* `ikuporter-buildmaster`
-* `ikuporter-builder`
+* `ikubuilder`
+* `ikubuilder-buildmaster`
+* `ikubuilder-builder`
 
 ### Static binaries
 
@@ -66,9 +66,9 @@ cargo build --release --target x86_64-unknown-linux-musl --workspace
 The result is fully static:
 
 ```sh
-$ file target/x86_64-unknown-linux-musl/release/ikuporter
+$ file target/x86_64-unknown-linux-musl/release/ikubuilder
 ELF 64-bit LSB pie executable, x86-64, ... static-pie linked, stripped
-$ ldd target/x86_64-unknown-linux-musl/release/ikuporter
+$ ldd target/x86_64-unknown-linux-musl/release/ikubuilder
         statically linked
 ```
 
@@ -77,7 +77,7 @@ The same approach works for `aarch64-unknown-linux-musl`,
 
 ## Configuration
 
-`ikuporter` reads `haikuports.conf` from (in order): `--config`, the current
+`ikubuilder` reads `haikuports.conf` from (in order): `--config`, the current
 directory, `~/config/settings/haikuports.conf`, then
 `/system/settings/haikuports.conf`.
 
@@ -98,29 +98,29 @@ A cross-build / buildmaster configuration additionally sets
 
 ```sh
 # Inspect the tree
-ikuporter list
-ikuporter search zlib
-ikuporter about zlib_ng
-ikuporter deps zlib_ng
+ikubuilder list
+ikubuilder search zlib
+ikubuilder about zlib_ng
+ikubuilder deps zlib_ng
 
 # Build a port and the dependencies that are missing
-ikuporter build zlib_ng -j8
+ikubuilder build zlib_ng -j8
 
 # Build only the named port, assuming dependencies are installed
-ikuporter build zlib_ng --no-dependencies
+ikubuilder build zlib_ng --no-dependencies
 
 # Validate recipes
-ikuporter lint
-ikuporter lint zlib_ng
+ikubuilder lint
+ikubuilder lint zlib_ng
 
 # Housekeeping
-ikuporter clean zlib_ng
-ikuporter purge zlib_ng
-ikuporter get
-ikuporter tree
+ikubuilder clean zlib_ng
+ikubuilder purge zlib_ng
+ikubuilder get
+ikubuilder tree
 ```
 
-`ikuporter build` resolves the dependency graph, builds missing ports in
+`ikubuilder build` resolves the dependency graph, builds missing ports in
 topological order, runs the recipe phases (`PATCH`, `BUILD`, `INSTALL`,
 `TEST`), creates packages with the `package` tool and writes `.DependencyInfo`
 sidecars for later planning.
@@ -132,11 +132,11 @@ It runs until stopped; nothing is restarted from a shell loop.
 
 ```sh
 mkdir -p /var/buildmaster
-ikuporter-buildmaster \
+ikubuilder-buildmaster \
     --config /var/buildmaster/haikuports/haikuports.conf \
     --data-dir /var/buildmaster/state \
     --bind 0.0.0.0:8080 \
-    --token-file /run/secrets/ikuporter-token \
+    --token-file /run/secrets/ikubuilder-token \
     --system-packages-directory /var/buildmaster/system-packages/master
 ```
 
@@ -144,7 +144,7 @@ Open `http://<host>:8080/` for the dashboard. Builders are separate machines or
 containers running the agent:
 
 ```sh
-ikuporter-builder \
+ikubuilder-builder \
     --server https://build.example.com \
     --name haiku-01 \
     --ports-tree /boot/home/haikuports \
@@ -192,7 +192,7 @@ Jobs whose dependencies are already in the package store are skipped with a
 
 ## Compatibility and current scope
 
-Recipes are shell scripts by design, so `ikuporter` evaluates them with `bash`
+Recipes are shell scripts by design, so `ikubuilder` evaluates them with `bash`
 and then parses the resulting environment. This is intentional: it keeps every
 existing HaikuPorts recipe usable.
 

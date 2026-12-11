@@ -1,0 +1,13 @@
+[package]
+name = "ikubuilder-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Wire protocol shared by the ikubuilder buildmaster and builders"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

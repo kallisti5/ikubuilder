@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ikuporter-core",
-    "crates/ikuporter-protocol",
-    "crates/ikuporter",
-    "crates/ikuporter-buildmaster",
-    "crates/ikuporter-builder",
+    "crates/ikubuilder-core",
+    "crates/ikubuilder-protocol",
+    "crates/ikubuilder",
+    "crates/ikubuilder-buildmaster",
+    "crates/ikubuilder-builder",
 ]
 
 [workspace.package]
@@ -13,8 +13,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-authors = ["HaikuPorter contributors", "ikuporter contributors"]
-repository = "https://github.com/haikuports/ikuporter"
+authors = ["HaikuPorter contributors", "ikubuilder contributors"]
+repository = "https://github.com/kallisti5/ikubuilder"
 description = "A clean, static-binary-friendly reimplementation of HaikuPorter"
 
 [workspace.dependencies]
@@ -46,8 +46,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 
-ikuporter-core = { path = "crates/ikuporter-core" }
-ikuporter-protocol = { path = "crates/ikuporter-protocol" }
+ikubuilder-core = { path = "crates/ikubuilder-core" }
+ikubuilder-protocol = { path = "crates/ikubuilder-protocol" }
 
 [profile.release]
 lto = "thin"

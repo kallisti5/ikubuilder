@@ -12,17 +12,17 @@
 ## Crate graph
 
 ```
-ikuporter-protocol
+ikubuilder-protocol
         ▲          ▲
         │          │
-ikuporter-buildmaster  ikuporter-builder
+ikubuilder-buildmaster  ikubuilder-builder
         ▲          ▲
-        └── ikuporter-core ──┘
+        └── ikubuilder-core ──┘
                 ▲
-             ikuporter
+             ikubuilder
 ```
 
-`ikuporter-core` has no server or CLI dependencies. `ikuporter-protocol` only
+`ikubuilder-core` has no server or CLI dependencies. `ikubuilder-protocol` only
 contains serde types and the UUID types used on the wire. The three binaries are
 thin shells around the core and protocol.
 
@@ -33,7 +33,7 @@ Recipes are bash scripts. They assign attributes such as `SUMMARY`,
 suffixes (`PROVIDES_devel`, `SUMMARY_doc`, ...), and define phase functions
 (`PATCH`, `BUILD`, `INSTALL`, `TEST`).
 
-`ikuporter` keeps that contract:
+`ikubuilder` keeps that contract:
 
 1. `Port::parse` builds the shell environment for the port (architecture,
    secondary-arch suffix, configure directories, revision placeholders, ...).
@@ -92,7 +92,7 @@ prerequirements, plus runtime requires of non-root dependencies) it:
 5. otherwise recurses into the provider port, records the package as `missing`,
    and appends the provider before the requester.
 
-The result feeds both the CLI (`ikuporter deps`, `ikuporter build`) and the
+The result feeds both the CLI (`ikubuilder deps`, `ikubuilder build`) and the
 server scheduler. Cycles currently produce a clear error; bootstrap cycle
 untangling is a planned extension.
 
@@ -120,7 +120,7 @@ not occur. `--force` discards the state and reapplies from a fresh unpack.
 ### Staged install
 
 HaikuPorter uses build packages and a packagefs chroot so that `$prefix` points
-at a real install tree. `ikuporter` currently uses a *staged install*:
+at a real install tree. `ikubuilder` currently uses a *staged install*:
 
 * each package receives a private directory under `work-<name>-<version>/packaging`;
 * `$prefix`, `$libDir`, `$includeDir`, ... are redirected into that tree;
@@ -210,7 +210,7 @@ dependents `Lost`.
 ### Pull-based protocol
 
 Builders are clients; the server is the only listener. The protocol is in
-`ikuporter-protocol`:
+`ikubuilder-protocol`:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -225,7 +225,7 @@ Builders are clients; the server is the only listener. The protocol is in
 | GET | `/api/v1/status` | dashboard/status snapshot |
 
 An optional shared token is checked through `Authorization: Bearer ...` or
-`X-Ikuporter-Token`.
+`X-Ikubuilder-Token`.
 
 ## Error handling
 
@@ -233,7 +233,7 @@ The core uses a single `Error` enum with context helpers. Build steps add path
 and command context; recipe evaluation adds the recipe path. Shell commands
 capture stdout/stderr and fail with both streams so remote build failures are
 diagnosable from the logged message. The binaries use `anyhow` at the edge and
-print a clean `ikuporter: ...` message.
+print a clean `ikubuilder: ...` message.
 
 ## Extension points
 

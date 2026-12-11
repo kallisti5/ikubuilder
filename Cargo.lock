@@ -619,25 +619,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "ikuporter"
+name = "ikubuilder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "ikuporter-core",
+ "ikubuilder-core",
  "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "ikuporter-builder"
+name = "ikubuilder-builder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "ikuporter-core",
- "ikuporter-protocol",
+ "ikubuilder-core",
+ "ikubuilder-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -648,14 +648,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "ikuporter-buildmaster"
+name = "ikubuilder-buildmaster"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
- "ikuporter-core",
- "ikuporter-protocol",
+ "ikubuilder-core",
+ "ikubuilder-protocol",
  "serde",
  "serde_json",
  "tokio",
@@ -667,7 +667,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ikuporter-core"
+name = "ikubuilder-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -683,7 +683,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ikuporter-protocol"
+name = "ikubuilder-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
