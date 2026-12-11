@@ -1,0 +1,229 @@
+# ikuporter
+
+`ikuporter` is a clean-room Rust reimplementation of
+[HaikuPorter](https://github.com/haikuports/haikuporter), the tool that fetches,
+patches, builds and packages [HaikuPorts](https://github.com/haikuports/haikuports)
+recipes.
+
+It keeps the parts that make HaikuPorts work — recipes are still ordinary bash
+scripts and the on-disk package metadata is unchanged — while redesigning the
+internals and, most importantly, replacing the old "run once and loop in a shell
+script" buildmaster with a real long-running server.
+
+## Highlights
+
+* **Static, dependency-free binaries.** All three programs build as
+  `static-pie` executables against musl. No Python, OpenSSL, SQLite or CMake
+  runtime is required, which matters when bootstrapping a new architecture.
+* **A real buildmaster server.** Persistent state, a job scheduler with
+  dependency-aware readiness, a pull-based builder protocol, an HTTP API and a
+  built-in dashboard.
+* **Pull-based builders.** Builders register with the server, claim work, stream
+  logs, download dependencies, upload packages and report completion. The master
+  never SSHes into a builder.
+* **Typed core, small modules.** Recipes are evaluated with `bash` and then
+  converted into a strongly typed model. Dependency resolution, packaging,
+  sources and the build pipeline are separate, testable modules.
+* **Persistent recipe cache.** The first scan of `haikuports` takes ~70 seconds;
+  subsequent scans take a couple of seconds even for thousands of recipes.
+* **One shared core.** The CLI, the server and the agent are built on the same
+  `ikuporter-core` crate, so planning and building cannot drift apart.
+
+## Workspace
+
+```
+crates/
+  ikuporter-core/       recipes, ports, repositories, dependency planning,
+                        sources, packaging, the build pipeline
+  ikuporter-protocol/   HTTP wire types shared by server and builders
+  ikuporter/            the `ikuporter` command line tool
+  ikuporter-buildmaster/ the `ikuporter-buildmaster` server
+  ikuporter-builder/    the `ikuporter-builder` agent
+```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
+[`docs/BUILDMASTER.md`](docs/BUILDMASTER.md) for the design.
+
+## Building
+
+```sh
+cargo build --release
+```
+
+The binaries are written to `target/release/`:
+
+* `ikuporter`
+* `ikuporter-buildmaster`
+* `ikuporter-builder`
+
+### Static binaries
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl --workspace
+```
+
+The result is fully static:
+
+```sh
+$ file target/x86_64-unknown-linux-musl/release/ikuporter
+ELF 64-bit LSB pie executable, x86-64, ... static-pie linked, stripped
+$ ldd target/x86_64-unknown-linux-musl/release/ikuporter
+        statically linked
+```
+
+The same approach works for `aarch64-unknown-linux-musl`,
+`riscv64gc-unknown-linux-musl`, and the other musl targets.
+
+## Configuration
+
+`ikuporter` reads `haikuports.conf` from (in order): `--config`, the current
+directory, `~/config/settings/haikuports.conf`, then
+`/system/settings/haikuports.conf`.
+
+A minimal native configuration:
+
+```conf
+TREE_PATH="/boot/home/haikuports"
+PACKAGER="Your Name <you@example.com>"
+CREATE_SOURCE_PACKAGES="yes"
+```
+
+A cross-build / buildmaster configuration additionally sets
+`TARGET_ARCHITECTURE`, `SECONDARY_TARGET_ARCHITECTURES`, `PACKAGE_COMMAND`,
+`PACKAGE_REPO_COMMAND`, `LICENSES_DIRECTORY`, and the cross-tool locations. See
+[`haikuports-sample.conf`](haikuports-sample.conf).
+
+## Single-machine usage
+
+```sh
+# Inspect the tree
+ikuporter list
+ikuporter search zlib
+ikuporter about zlib_ng
+ikuporter deps zlib_ng
+
+# Build a port and the dependencies that are missing
+ikuporter build zlib_ng -j8
+
+# Build only the named port, assuming dependencies are installed
+ikuporter build zlib_ng --no-dependencies
+
+# Validate recipes
+ikuporter lint
+ikuporter lint zlib_ng
+
+# Housekeeping
+ikuporter clean zlib_ng
+ikuporter purge zlib_ng
+ikuporter get
+ikuporter tree
+```
+
+`ikuporter build` resolves the dependency graph, builds missing ports in
+topological order, runs the recipe phases (`PATCH`, `BUILD`, `INSTALL`,
+`TEST`), creates packages with the `package` tool and writes `.DependencyInfo`
+sidecars for later planning.
+
+## Buildmaster server
+
+The server owns the ports tree, package store, job queue, builders and status.
+It runs until stopped; nothing is restarted from a shell loop.
+
+```sh
+mkdir -p /var/buildmaster
+ikuporter-buildmaster \
+    --config /var/buildmaster/haikuports/haikuports.conf \
+    --data-dir /var/buildmaster/state \
+    --bind 0.0.0.0:8080 \
+    --token-file /run/secrets/ikuporter-token \
+    --system-packages-directory /var/buildmaster/system-packages/master
+```
+
+Open `http://<host>:8080/` for the dashboard. Builders are separate machines or
+containers running the agent:
+
+```sh
+ikuporter-builder \
+    --server https://build.example.com \
+    --name haiku-01 \
+    --ports-tree /boot/home/haikuports \
+    --build-dir /boot/home/builder-work \
+    --jobs 8
+```
+
+The agent registers, claims one job at a time, syncs the ports tree to the
+revision the job was planned against, downloads dependencies, builds, uploads
+the resulting `.hpkg` files and reports completion. It sends heartbeats while a
+build is in progress; jobs from lost builders are requeued automatically.
+
+Enqueue work from the dashboard or the API:
+
+```sh
+# One or more ports (their missing dependencies are added automatically)
+curl -s -X POST http://localhost:8080/api/v1/enqueue \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"ports","ports":["mesa","zlib_ng"]}'
+
+# Everything
+curl -s -X POST http://localhost:8080/api/v1/enqueue \
+  -H 'Content-Type: application/json' -d '{"mode":"everything"}'
+
+# Ports changed since the last processed git revision
+curl -s -X POST http://localhost:8080/api/v1/enqueue \
+  -H 'Content-Type: application/json' -d '{"mode":"changed"}'
+```
+
+### Job lifecycle
+
+```
+Blocked ──(dependencies available)──▶ Ready ──(claimed)──▶ Assigned
+   │                                                          │
+   │                                                          ▼
+   ├────────(dependency failed)────────▶ Lost             Running
+   │                                                          │
+   └──────────────────────────────▶ Failed ◀──────────────────┘
+                                                          Succeeded
+```
+
+Jobs whose dependencies are already in the package store are skipped with a
+"revision bump required" reason, exactly like HaikuPorter. State is persisted to
+`<data-dir>/state.json`; packages and logs live next to it.
+
+## Compatibility and current scope
+
+Recipes are shell scripts by design, so `ikuporter` evaluates them with `bash`
+and then parses the resulting environment. This is intentional: it keeps every
+existing HaikuPorts recipe usable.
+
+Implemented today:
+
+* recipe evaluation, typed attributes, inheritance and package extensions
+* persistent recipe cache and ports-tree scanning/search
+* dependency planning across recipes, `.DependencyInfo` files and `.hpkg`
+  metadata
+* source fetching (`http(s)`, `file://`, git), SHA-256 validation, unpacking and
+  patching
+* the build pipeline with a staged install, `package create`, and sidecar
+  dependency info
+* the buildmaster server, scheduler, lease handling, HTTP API, dashboard and
+  pull-based builder agent
+* static musl builds
+
+Not yet implemented (tracked as follow-up work):
+
+* chroot/sandbox isolation for builds (the pipeline is structured so a sandbox
+  provider can wrap it without changing the stages)
+* Haiku build packages as an alternative to the staged install
+* repository creation/signing and S3-backed package storage
+* source-package rigging and bootstrap-cycle untangling
+* full policy validation, `why`, `extract-patchset`, and exact CLI parity with
+  every HaikuPorter flag
+
+The core and protocol crates are deliberately small and dependency-light so
+these can be added without destabilising the server.
+
+## License
+
+MIT. Portions of the shell scriptlet helpers and recipe semantics are derived
+from HaikuPorter, also MIT licensed.

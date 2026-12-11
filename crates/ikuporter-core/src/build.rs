@@ -1,0 +1,525 @@
+//! The fetch/unpack/patch/build/install/package pipeline.
+//!
+//! The pipeline uses a *staged install*: each package gets a private install
+//! tree under the work directory and the recipe's `$prefix` and related
+//! variables are redirected there. This keeps the core build logic independent
+//! of Haiku build packages while still supporting sub-packages, `packageEntries`
+//! and the usual recipe helpers. A sandbox provider can later run the same
+//! pipeline inside a chroot without changing the stages below.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::dependency::is_source_package_source;
+use crate::error::{Context, Error, Result};
+use crate::package::Package;
+use crate::policy::Policy;
+use crate::port::Port;
+use crate::recipe::{Phase, Recipe};
+use crate::shell;
+use crate::source::{self, SourceLayout};
+use crate::util;
+
+/// Which pipeline stages to execute.
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
+    pub patch: bool,
+    pub build: bool,
+    pub package: bool,
+    pub test: bool,
+    pub force: bool,
+    pub quiet: bool,
+    pub no_git_repo: bool,
+}
+
+impl std::default::Default for BuildOptions {
+    fn default() -> Self {
+        BuildOptions {
+            patch: true,
+            build: true,
+            package: true,
+            test: false,
+            force: false,
+            quiet: false,
+            no_git_repo: false,
+        }
+    }
+}
+
+struct Staging {
+    root: PathBuf,
+    base_prefix: PathBuf,
+    port_links: PathBuf,
+}
+
+impl Staging {
+    fn create(port: &Port) -> Result<Self> {
+        let root = port.packaging_base_dir.clone();
+        let links = root.join("links");
+        util::remove_dir_if_exists(&root)?;
+        fs::create_dir_all(&links).with_context(|| format!("creating {}", links.display()))?;
+
+        let port_links = links.join(port.revisioned_name());
+        fs::create_dir_all(&port_links)
+            .with_context(|| format!("creating {}", port_links.display()))?;
+
+        let base_prefix = port_links.join(".self");
+
+        for package in &port.packages {
+            if package.is_source() {
+                continue;
+            }
+            let install_dir = root.join(package.revisioned_name());
+            fs::create_dir_all(&install_dir)
+                .with_context(|| format!("creating {}", install_dir.display()))?;
+
+            let package_link = links.join(package.revisioned_name());
+            fs::create_dir_all(&package_link)
+                .with_context(|| format!("creating {}", package_link.display()))?;
+            let self_link = package_link.join(".self");
+            let _ = fs::remove_file(&self_link);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&install_dir, &self_link).with_context(|| {
+                format!(
+                    "symlinking {} -> {}",
+                    self_link.display(),
+                    install_dir.display()
+                )
+            })?;
+        }
+
+        // The base package link is created by the loop above: the base
+        // package's revisioned name is the same as the port's revisioned name.
+        Ok(Staging {
+            root,
+            base_prefix,
+            port_links,
+        })
+    }
+
+    fn install_dir(&self, port: &Port, package: &Package) -> PathBuf {
+        let _ = port;
+        self.root.join(package.revisioned_name())
+    }
+
+    /// Redirect prefix-based shell variables into the staging tree.
+    fn shell_variables(&self, port: &Port) -> BTreeMap<String, String> {
+        let mut vars = port.action_shell_variables();
+        let old_prefix = vars.get("prefix").cloned().unwrap_or_default();
+        let new_prefix = self.base_prefix.display().to_string();
+
+        for value in vars.values_mut() {
+            if !old_prefix.is_empty() && value.contains(&old_prefix) {
+                *value = value.replace(&old_prefix, &new_prefix);
+            }
+        }
+        vars.insert("prefix".into(), new_prefix.clone());
+        vars.insert("sysconfDir".into(), format!("{}/settings", new_prefix));
+        vars.insert(
+            "portPackageLinksDir".into(),
+            self.port_links.display().to_string(),
+        );
+        vars.insert("installDestDir".into(), String::new());
+        if let Some(debug) = vars.get_mut("debugInfoDir") {
+            *debug = format!("{}/develop/debug", new_prefix);
+        }
+        vars
+    }
+}
+
+/// Build a port end-to-end.
+pub fn build_port<F>(
+    port: &mut Port,
+    options: &BuildOptions,
+    policy: &mut Policy,
+    mut log: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: FnMut(&str),
+{
+    let recipe = port.parse()?.clone();
+    port.ensure_prepared_recipe()?;
+    policy.check_port(port)?;
+    port.create_work_dirs()?;
+
+    let staging = Staging::create(port)?;
+    let variables = staging.shell_variables(port);
+
+    let layouts = prepare_sources(port, &recipe, options, &mut log)?;
+    populate_additional_files(port)?;
+
+    let action_dir = layouts
+        .first()
+        .map(|layout| layout.source_dir.clone())
+        .unwrap_or_else(|| port.work_dir.clone());
+    if !action_dir.exists() {
+        fs::create_dir_all(&action_dir)
+            .with_context(|| format!("creating {}", action_dir.display()))?;
+    }
+
+    if options.patch && recipe.has_phase(Phase::Patch) {
+        run_phase(
+            port,
+            Phase::Patch,
+            &variables,
+            &action_dir,
+            options,
+            &mut log,
+        )?;
+        port.set_flag("patch", "1")?;
+    }
+
+    if options.build && recipe.has_phase(Phase::Build) {
+        if port.check_flag("build", "1") && !options.force {
+            log("skipping build (already done; use --force to rebuild)");
+        } else {
+            run_phase(
+                port,
+                Phase::Build,
+                &variables,
+                &action_dir,
+                options,
+                &mut log,
+            )?;
+            port.set_flag("build", "1")?;
+        }
+    }
+
+    if options.package && recipe.has_phase(Phase::Install) {
+        run_phase(
+            port,
+            Phase::Install,
+            &variables,
+            &action_dir,
+            options,
+            &mut log,
+        )?;
+    }
+
+    if options.test && recipe.has_phase(Phase::Test) {
+        run_phase(
+            port,
+            Phase::Test,
+            &variables,
+            &action_dir,
+            options,
+            &mut log,
+        )?;
+    }
+
+    let mut outputs = Vec::new();
+    if options.package {
+        for package in port.packages.clone() {
+            if package.is_source() {
+                continue;
+            }
+            let install_dir = staging.install_dir(port, &package);
+            create_package(port, &recipe, &package, &install_dir, policy, &mut log)?;
+            outputs.push(move_package(port, &package, &mut log)?);
+        }
+
+        if let Some(source_package) = port.source_package().cloned() {
+            let install_dir = staging.install_dir(port, &source_package);
+            create_source_package(
+                port,
+                &recipe,
+                &source_package,
+                &install_dir,
+                &layouts,
+                &mut log,
+            )?;
+            outputs.push(move_package(port, &source_package, &mut log)?);
+        }
+    }
+
+    Ok(outputs)
+}
+
+fn prepare_sources<F>(
+    port: &Port,
+    recipe: &Recipe,
+    options: &BuildOptions,
+    log: &mut F,
+) -> Result<Vec<SourceLayout>>
+where
+    F: FnMut(&str),
+{
+    let mut layouts = Vec::new();
+    for spec in &recipe.sources {
+        let layout = SourceLayout::for_port(port, spec);
+        if is_source_package_source(spec) {
+            log(&format!(
+                "source {} comes from a package; skipping download",
+                layout.index
+            ));
+            // The source package is expected to have been extracted by the
+            // caller. We still record the layout so actions can find it.
+            layouts.push(layout);
+            continue;
+        }
+
+        log(&format!(
+            "fetching source {} ({})",
+            layout.index,
+            layout.fetch_target.display()
+        ));
+        source::fetch(port, &layout, spec)?;
+        source::validate_checksum(port, &layout, spec)?;
+
+        log(&format!("unpacking source {}", layout.index));
+        source::unpack(port, &layout)?;
+
+        if options.patch {
+            source::apply_patches(port, &layout, !options.no_git_repo)?;
+        }
+
+        layouts.push(layout);
+    }
+    Ok(layouts)
+}
+
+fn populate_additional_files(port: &Port) -> Result<()> {
+    if !port.additional_files_dir.is_dir() {
+        return Ok(());
+    }
+    let target = port.work_dir.join("additional-files");
+    util::copy_dir_all(&port.additional_files_dir, &target)?;
+    Ok(())
+}
+
+fn run_phase<F>(
+    port: &Port,
+    phase: Phase,
+    variables: &BTreeMap<String, String>,
+    cwd: &Path,
+    options: &BuildOptions,
+    log: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    let mut vars = variables.clone();
+    vars.insert(
+        "fileToParse".into(),
+        port.prepared_recipe_file.display().to_string(),
+    );
+    vars.insert("recipeAction".into(), phase.as_str().to_string());
+    if options.quiet {
+        vars.insert("quiet".into(), "1".into());
+    }
+
+    let script = format!(
+        "{}{}",
+        shell::variable_setters(&vars),
+        crate::scriptlets::RECIPE_ACTION
+    );
+    let env = shell::shell_env(&BTreeMap::new());
+
+    log(&format!("running {} phase", phase));
+    shell::run_shell_streaming(&script, &env, cwd, log)
+        .map_err(|error| Error::msg(format!("{} phase failed: {}", phase, error)))
+}
+
+fn create_package<F>(
+    port: &Port,
+    recipe: &Recipe,
+    package: &Package,
+    install_dir: &Path,
+    policy: &mut Policy,
+    log: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("creating {}", install_dir.display()))?;
+
+    // Ship license files with the package.
+    if port.licenses_dir.is_dir() {
+        let target = install_dir.join("data/licenses");
+        util::copy_dir_all(&port.licenses_dir, &target)?;
+    }
+
+    let package_info = package.render_package_info(&port.config, recipe, true);
+    util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
+
+    policy.check_package_directory(&port.name, package, install_dir)?;
+
+    if let Some(mimeset) = port.config.mimeset_command() {
+        let mut command = std::process::Command::new(mimeset);
+        command
+            .arg("--all")
+            .arg("--mimedb")
+            .arg("data/mime_db")
+            .arg("--mimedb")
+            .arg(
+                port.config
+                    .system_mime_db
+                    .as_deref()
+                    .map(Path::display)
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "/boot/system/data/mime_db".to_string()),
+            )
+            .arg(".")
+            .current_dir(install_dir);
+        let _ = util::run_capture(&mut command);
+    }
+
+    let output = port.hpkg_dir.join(package.hpkg_name());
+    let package_command = port
+        .config
+        .package_command()
+        .ok_or_else(|| Error::msg("the 'package' command was not found"))?;
+
+    let mut command = std::process::Command::new(package_command);
+    command.arg("create");
+    if let Some(level) = port.config.package_compression_level {
+        command.arg(format!("-{}", level));
+    }
+    command.arg(&output).current_dir(install_dir);
+    log(&format!("creating {}", output.display()));
+    let result = util::run_capture(&mut command)?;
+    if !result.stdout.trim().is_empty() {
+        log(result.stdout.trim_end());
+    }
+
+    // Write a sidecar so later dependency resolution does not have to inspect
+    // the package itself.
+    std::fs::create_dir_all(&port.config.repository_path)?;
+    package.write_dependency_info(&port.config.repository_path)?;
+
+    Ok(())
+}
+
+fn create_source_package<F>(
+    port: &Port,
+    recipe: &Recipe,
+    package: &Package,
+    install_dir: &Path,
+    layouts: &[SourceLayout],
+    log: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("creating {}", install_dir.display()))?;
+
+    let sources_root = install_dir
+        .join("develop/sources")
+        .join(port.revisioned_name());
+    fs::create_dir_all(&sources_root)?;
+
+    for layout in layouts {
+        if !layout.source_dir.is_dir() {
+            continue;
+        }
+        let name = layout
+            .source_base_dir
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("source"));
+        util::copy_dir_all(&layout.source_dir, sources_root.join(name))?;
+    }
+
+    if port.patches_dir.is_dir() {
+        let target = sources_root.join("patches");
+        util::copy_dir_all(&port.patches_dir, &target)?;
+    }
+    if port.licenses_dir.is_dir() {
+        util::copy_dir_all(&port.licenses_dir, sources_root.join("licenses"))?;
+    }
+    if port.additional_files_dir.is_dir() {
+        util::copy_dir_all(
+            &port.additional_files_dir,
+            sources_root.join("additional-files"),
+        )?;
+    }
+    if recipe.path.is_file() {
+        let _ = fs::copy(
+            &recipe.path,
+            sources_root.join(
+                recipe
+                    .path
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("recipe")),
+            ),
+        );
+    }
+
+    let package_info = package.render_package_info(&port.config, recipe, false);
+    util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
+
+    let output = port.hpkg_dir.join(package.hpkg_name());
+    let package_command = port
+        .config
+        .package_command()
+        .ok_or_else(|| Error::msg("the 'package' command was not found"))?;
+    let mut command = std::process::Command::new(package_command);
+    command.arg("create");
+    if let Some(level) = port.config.package_compression_level {
+        command.arg(format!("-{}", level));
+    }
+    command.arg(&output).current_dir(install_dir);
+    log(&format!("creating source package {}", output.display()));
+    let result = util::run_capture(&mut command)?;
+    if !result.stdout.trim().is_empty() {
+        log(result.stdout.trim_end());
+    }
+    Ok(())
+}
+
+fn move_package<F>(port: &Port, package: &Package, log: &mut F) -> Result<PathBuf>
+where
+    F: FnMut(&str),
+{
+    let source = port.hpkg_dir.join(package.hpkg_name());
+    if !source.is_file() {
+        return Err(Error::msg(format!(
+            "package {} was not created",
+            source.display()
+        )));
+    }
+    fs::create_dir_all(&port.config.packages_path)
+        .with_context(|| format!("creating {}", port.config.packages_path.display()))?;
+    let target = port.config.packages_path.join(package.hpkg_name());
+    if target.exists() {
+        fs::remove_file(&target).ok();
+    }
+    fs::rename(&source, &target).or_else(|_| {
+        fs::copy(&source, &target)?;
+        fs::remove_file(&source)
+    })?;
+    log(&format!("grabbed {}", target.display()));
+    Ok(target)
+}
+
+/// Convenience function for callers that only need to know the package
+/// filenames a port would produce.
+pub fn package_names(port: &mut Port) -> Result<Vec<String>> {
+    port.parse()?;
+    Ok(port
+        .packages
+        .iter()
+        .map(|package| package.hpkg_name())
+        .collect())
+}
+
+/// Verify that the system can build (package command present, ports tree
+/// present, etc.).
+pub fn check_build_environment(config: &Config) -> Result<()> {
+    if !config.tree_path.is_dir() {
+        return Err(Error::msg(format!(
+            "ports tree {} does not exist",
+            config.tree_path.display()
+        )));
+    }
+    if config.package_command().is_none() {
+        return Err(Error::msg(
+            "the 'package' command is required to create packages",
+        ));
+    }
+    Ok(())
+}

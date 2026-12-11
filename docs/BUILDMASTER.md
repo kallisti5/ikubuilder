@@ -1,0 +1,200 @@
+# Buildmaster operations
+
+The buildmaster is a long-running server that owns the ports tree, package
+store, scheduler and builder registry. Builders are pull-based agents; the
+server never opens SSH connections to them.
+
+## Topology
+
+```
+                    ┌────────────────────────────┐
+  dashboard / API ─▶│ ikuporter-buildmaster      │
+  (operators)       │  scheduler + state + HTTP  │
+                    └───────────┬────────────────┘
+                                │ pull: claim / log / upload
+                 ┌──────────────┼──────────────┐
+                 ▼              ▼              ▼
+          ikuporter-builder  ikuporter-builder  ikuporter-builder
+             (Haiku 1)          (Haiku 2)         (Haiku N)
+```
+
+Each builder needs:
+
+* a git checkout of the HaikuPorts tree,
+* a writable build directory,
+* the Haiku `package` tool on `PATH`,
+* network access to the buildmaster.
+
+The buildmaster needs:
+
+* a HaikuPorts checkout,
+* the `package` tool **only** if you want it to inspect `.hpkg` metadata for
+  dependency solving,
+* a system package set (the packages that are always present, such as `haiku`,
+  `haiku_devel`, `coreutils`, `cmd:bash`, ...),
+* the static `ikuporter-buildmaster` binary.
+
+## Starting the server
+
+```sh
+ikuporter-buildmaster \
+  --config /var/buildmaster/haikuports/haikuports.conf \
+  --data-dir /var/buildmaster/state \
+  --system-packages-directory /var/buildmaster/system-packages/master \
+  --bind 0.0.0.0:8080 \
+  --token-file /run/secrets/ikuporter-token
+```
+
+Flags:
+
+| Flag | Description |
+| --- | --- |
+| `--config` | `haikuports.conf` to use (standard search path if omitted) |
+| `--data-dir` | persistent state, packages, logs and repositories |
+| `--bind` | listen address (default `127.0.0.1:8080`) |
+| `--token` | shared secret for builders and mutating API calls |
+| `--system-packages-directory` | package set used for dependency solving |
+| `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
+| `--max-attempts` | attempts before a lost job is failed (default 3) |
+| `--everything-on-start` | enqueue all active ports immediately |
+
+The server overrides `PACKAGES_PATH` and `REPOSITORY_PATH` from the
+configuration so that everything lives under `--data-dir`.
+
+### Data directory layout
+
+```
+<data-dir>/
+  state.json        persistent scheduler/builders/jobs/available state
+  logs/             <job-id>.log, append-only build logs
+  packages/         uploaded .hpkg files (the canonical package store)
+  repository/       dependency sidecars and (future) published repositories
+```
+
+`state.json` is written atomically after every mutation. Logs and packages are
+plain files, so they are easy to back up or mount on shared storage.
+
+## Registering builders
+
+```sh
+ikuporter-builder \
+  --server https://build.example.com \
+  --name haiku-01 \
+  --token-file /run/secrets/ikuporter-token \
+  --ports-tree /boot/home/haikuports \
+  --build-dir /boot/home/builder-work \
+  --jobs 8 \
+  --label x86_64 \
+  --label ssd
+```
+
+The agent:
+
+1. registers (or re-registers) and receives a builder ID;
+2. heartbeats every 20 seconds, including while a build is running;
+3. claims one job at a time (one job per agent process; run more agents for more
+   concurrency);
+4. checks out the job's `tree_revision` if the tree is a git checkout;
+5. downloads the dependency `.hpkg` files it needs from
+   `/api/v1/packages/<name>` into its build directory;
+6. builds the port in-process with `ikuporter-core`;
+7. uploads each resulting `.hpkg`;
+8. reports completion (success/failure) with duration and optional artifact
+   metadata.
+
+If the buildmaster asks an agent to cancel via a heartbeat response, the agent
+stops claiming new work. A build already in progress is allowed to finish.
+
+## Enqueueing work
+
+The dashboard is at `/`. The same operations are available over HTTP:
+
+```sh
+# Specific ports (missing dependencies are added automatically)
+curl -s -X POST https://build.example.com/api/v1/enqueue \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"ports","ports":["mesa","zlib_ng"]}'
+
+# All active ports
+curl -s -X POST https://build.example.com/api/v1/enqueue \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"everything"}'
+
+# Ports changed since the last processed revision
+curl -s -X POST https://build.example.com/api/v1/enqueue \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"changed"}'
+```
+
+`mode: "changed"` runs `git diff-tree` in the ports tree and maps changed files
+to ports (recipes, patches, additional files). The baseline is either the
+`revision` field in the request or the server's `processed_revision`, which is
+updated when a changed run is enqueued. With no baseline it behaves like
+`everything`.
+
+`mode: "repository"` currently records a repository-update request in the status
+but does not rebuild the published repository yet.
+
+Every enqueue creates a `BuildRun`; its jobs are visible in the dashboard and
+`/api/v1/jobs`.
+
+## Scheduling rules
+
+* A job is **Ready** only when all of its `missing` package names are in the
+  server's available set.
+* Intact packages already in the store are treated as available. If every
+  package a port would produce already exists, the port is skipped with
+  `all packages already exist (revision bump required)` unless `force` is set.
+* A port can only have one non-terminal job at a time.
+* A job is claimed by a builder whose `target_architecture` matches the job.
+* On success, the produced versioned names enter the available set and
+  dependents are promoted.
+* On failure, direct and transitive dependents are marked **Lost** with the
+  failing dependency in the error.
+
+## Leases and failure handling
+
+The server expires builders that have not heartbeat within
+`--heartbeat-timeout`. Their jobs are returned to **Ready** and tried again. After
+`--max-attempts`, the job is marked **Failed** instead of being requeued.
+
+Jobs are never silently lost: a terminal state is visible in the dashboard and
+in `state.json`.
+
+## Security
+
+* Bind to a private interface or put the server behind a TLS-terminating proxy.
+* Set `--token`; all builder endpoints and `POST /api/v1/enqueue` then require
+  `Authorization: Bearer <token>` or `X-Ikuporter-Token`.
+* The dashboard is read-only by default; it prompts for the token before posting
+  an enqueue request.
+* Do not expose the package store directly; builders fetch through the
+  authenticated endpoint.
+
+## Operations checklist
+
+1. Check out the HaikuPorts tree and configure `haikuports.conf`.
+2. Prepare the system package set under
+   `system-packages/<branch>` (the `generate_system_packages` tool from
+   HaikuPorter is a good starting point).
+3. Start the buildmaster with a persistent `--data-dir`.
+4. Start one agent per build slot.
+5. Enqueue `changed` from a timer or CI job, or `everything` for a full run.
+6. Watch `build_status`, counts and per-job logs in the dashboard.
+7. Back up `state.json`, `logs/` and `packages/`.
+
+## Static deployment
+
+`ikuporter-buildmaster` is a static musl binary. It can run in a minimal
+container with only the tools it shells out to:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl --workspace
+```
+
+Mount the ports tree and data directory, provide `git` (for the tree revision)
+and optionally the Haiku `package`/`package_repo` tools, and start the server.

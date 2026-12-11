@@ -1,0 +1,689 @@
+//! Resolvable expressions, provides matching and build planning.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::error::{Error, Result};
+use crate::package::{DependencyInfo, Package, PackageArtifact};
+use crate::port::Port;
+use crate::recipe::SourceSpec;
+use crate::scriptlets;
+use crate::version::version_cmp;
+
+/// A versioned or unversioned name provided by a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolvable {
+    pub name: String,
+    pub version: Option<String>,
+    pub compatible_version: Option<String>,
+}
+
+impl Resolvable {
+    pub fn parse(value: &str) -> Self {
+        static PATTERN: OnceLock<Regex> = OnceLock::new();
+        let pattern = PATTERN.get_or_init(|| {
+            Regex::new(
+                r"(?i)^([^\s=]+)\s*(?:=\s*([^\s]+)\s*(?:(?:\(compatible|compat)\s*>=\s*([^\s)]+))?)?",
+            )
+            .expect("valid resolvable pattern")
+        });
+
+        let value = value.trim();
+        if let Some(captures) = pattern.captures(value) {
+            Resolvable {
+                name: captures
+                    .get(1)
+                    .map(|m| m.as_str().to_ascii_lowercase())
+                    .unwrap_or_default(),
+                version: captures.get(2).map(|m| m.as_str().to_string()),
+                compatible_version: captures.get(3).map(|m| m.as_str().to_string()),
+            }
+        } else {
+            Resolvable {
+                name: value.to_ascii_lowercase(),
+                version: None,
+                compatible_version: None,
+            }
+        }
+    }
+
+    pub fn unversioned_name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// A requirement like `lib:libz >= 1.2`, optionally qualified with `base`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvableExpression {
+    pub name: String,
+    pub operator: Option<String>,
+    pub version: Option<String>,
+    pub base: bool,
+}
+
+impl ResolvableExpression {
+    pub fn parse(value: &str, ignore_base: bool) -> Self {
+        static PATTERN: OnceLock<Regex> = OnceLock::new();
+        let pattern = PATTERN.get_or_init(|| {
+            Regex::new(r"^([^\s=!<>]+)\s*([=!<>]+)?\s*([^\s]+)?").expect("valid expression")
+        });
+
+        let value = value.trim();
+        let base = !ignore_base && value.ends_with(" base");
+        if let Some(captures) = pattern.captures(value) {
+            ResolvableExpression {
+                name: captures
+                    .get(1)
+                    .map(|m| m.as_str().to_ascii_lowercase())
+                    .unwrap_or_default(),
+                operator: captures.get(2).map(|m| m.as_str().to_string()),
+                version: captures.get(3).map(|m| m.as_str().to_string()),
+                base,
+            }
+        } else {
+            ResolvableExpression {
+                name: value.to_ascii_lowercase(),
+                operator: None,
+                version: None,
+                base,
+            }
+        }
+    }
+
+    pub fn matches_provide(&self, provide: &Resolvable) -> bool {
+        if self.name != provide.name {
+            return false;
+        }
+        let Some(operator) = &self.operator else {
+            return true;
+        };
+        let Some(required) = &self.version else {
+            return true;
+        };
+        let Some(provided) = &provide.version else {
+            return false;
+        };
+        let ordering = version_cmp(provided, required);
+        match operator.as_str() {
+            "=" | "==" => ordering == std::cmp::Ordering::Equal,
+            "!=" => ordering != std::cmp::Ordering::Equal,
+            ">" => ordering == std::cmp::Ordering::Greater,
+            ">=" => ordering != std::cmp::Ordering::Less,
+            "<" => ordering == std::cmp::Ordering::Less,
+            "<=" => ordering != std::cmp::Ordering::Greater,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for ResolvableExpression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name)?;
+        if let (Some(operator), Some(version)) = (&self.operator, &self.version) {
+            write!(f, " {} {}", operator, version)?;
+        }
+        if self.base {
+            f.write_str(" base")?;
+        }
+        Ok(())
+    }
+}
+
+/// A package as seen by the resolver: either derived from a recipe or from an
+/// existing `.DependencyInfo`/package on disk.
+#[derive(Debug, Clone)]
+pub struct PackageRecord {
+    pub name: String,
+    pub version: String,
+    pub architecture: String,
+    pub provides: Vec<Resolvable>,
+    pub requires: Vec<String>,
+    pub build_requires: Vec<String>,
+    pub build_prerequires: Vec<String>,
+    pub test_requires: Vec<String>,
+    pub hpkg_name: Option<String>,
+    pub port_id: Option<String>,
+    pub extension: Option<String>,
+    pub present: bool,
+}
+
+impl PackageRecord {
+    pub fn versioned_name(&self) -> String {
+        format!("{}-{}", self.name, self.version)
+    }
+
+    pub fn from_package(port_id: &str, package: &Package) -> Self {
+        PackageRecord {
+            name: package.name.clone(),
+            version: package.version.clone(),
+            architecture: package.architecture.to_string(),
+            provides: package
+                .keys
+                .provides
+                .iter()
+                .map(|provide| Resolvable::parse(provide))
+                .collect(),
+            requires: package.keys.requires.clone(),
+            build_requires: package.keys.build_requires.clone(),
+            build_prerequires: package.keys.build_prerequires.clone(),
+            test_requires: package.keys.test_requires.clone(),
+            hpkg_name: Some(package.hpkg_name()),
+            port_id: Some(port_id.to_string()),
+            extension: Some(package.extension.clone()),
+            present: false,
+        }
+    }
+
+    pub fn from_dependency_info(info: &DependencyInfo, present: bool) -> Self {
+        PackageRecord {
+            name: info.name.clone(),
+            version: info.version.clone(),
+            architecture: info.architecture.clone(),
+            provides: info
+                .provides
+                .iter()
+                .map(|provide| Resolvable::parse(provide))
+                .collect(),
+            requires: info.requires.clone(),
+            build_requires: info.build_requires.clone(),
+            build_prerequires: info.build_prerequires.clone(),
+            test_requires: info.test_requires.clone(),
+            hpkg_name: None,
+            port_id: None,
+            extension: None,
+            present,
+        }
+    }
+
+    fn satisfying_version(&self, expression: &ResolvableExpression) -> Option<String> {
+        self.provides
+            .iter()
+            .filter(|provide| expression.matches_provide(provide))
+            .filter_map(|provide| provide.version.clone())
+            .max_by(|a, b| version_cmp(a, b))
+    }
+
+    fn matches(&self, expression: &ResolvableExpression) -> bool {
+        self.provides
+            .iter()
+            .any(|provide| expression.matches_provide(provide))
+    }
+
+    pub fn is_source(&self) -> bool {
+        self.architecture == "source" || self.extension.as_deref() == Some("source")
+    }
+}
+
+/// An index of provides.
+#[derive(Debug, Default, Clone)]
+pub struct ProvidesIndex {
+    by_name: BTreeMap<String, Vec<PackageRecord>>,
+}
+
+impl ProvidesIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, record: PackageRecord) {
+        for provide in &record.provides {
+            self.by_name
+                .entry(provide.name.clone())
+                .or_default()
+                .push(record.clone());
+        }
+    }
+
+    pub fn find(&self, expression: &ResolvableExpression) -> Option<PackageRecord> {
+        let candidates = self.by_name.get(&expression.name)?;
+        let mut matches: Vec<&PackageRecord> = candidates
+            .iter()
+            .filter(|record| !record.is_source())
+            .filter(|record| record.matches(expression))
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+
+        matches.sort_by(|a, b| {
+            b.present
+                .cmp(&a.present)
+                .then_with(|| {
+                    let va = a
+                        .satisfying_version(expression)
+                        .unwrap_or_else(|| a.version.clone());
+                    let vb = b
+                        .satisfying_version(expression)
+                        .unwrap_or_else(|| b.version.clone());
+                    version_cmp(&vb, &va)
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Some(matches[0].clone())
+    }
+}
+
+/// A single unit of work in a build plan.
+#[derive(Debug, Clone)]
+pub struct BuildPlanItem {
+    pub port_id: String,
+    pub port_name: String,
+    pub version: String,
+    pub revision: u32,
+    pub category: String,
+    pub recipe_path: PathBuf,
+    pub produces: Vec<PackageArtifact>,
+    pub dependencies: Vec<DependencyArtifact>,
+    pub missing: Vec<String>,
+    pub present: Vec<String>,
+}
+
+/// A dependency package that must be available on the builder.
+#[derive(Debug, Clone)]
+pub struct DependencyArtifact {
+    pub versioned_name: String,
+    pub hpkg_name: String,
+    pub present: bool,
+}
+
+/// Compute an ordered build plan for the given targets.
+pub struct BuildGraph<'a> {
+    ports: &'a [Port],
+    port_by_id: BTreeMap<String, usize>,
+    name_to_ids: BTreeMap<String, Vec<String>>,
+    index: ProvidesIndex,
+    available: BTreeSet<String>,
+    implicit: BTreeSet<String>,
+}
+
+impl<'a> BuildGraph<'a> {
+    pub fn new(
+        ports: &'a [Port],
+        extra_records: Vec<PackageRecord>,
+        available: BTreeSet<String>,
+        implicit: BTreeSet<String>,
+    ) -> Self {
+        let mut port_by_id = BTreeMap::new();
+        let mut name_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut index = ProvidesIndex::new();
+
+        for (position, port) in ports.iter().enumerate() {
+            port_by_id.insert(port.id(), position);
+            name_to_ids
+                .entry(port.name.clone())
+                .or_default()
+                .push(port.id());
+            for package in &port.packages {
+                if package.is_source() {
+                    continue;
+                }
+                index.add(PackageRecord::from_package(&port.id(), package));
+            }
+        }
+        for record in extra_records {
+            index.add(record);
+        }
+
+        BuildGraph {
+            ports,
+            port_by_id,
+            name_to_ids,
+            index,
+            available,
+            implicit,
+        }
+    }
+
+    /// Resolve a list of target port IDs (or names) into an ordered plan.
+    pub fn resolve(&self, targets: &[String]) -> Result<Vec<BuildPlanItem>> {
+        let mut resolved = Vec::new();
+        let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
+
+        for target in targets {
+            let port_id = self.resolve_port_id(target)?;
+            self.visit(&port_id, true, &mut state, &mut resolved)?;
+        }
+
+        Ok(resolved)
+    }
+
+    fn resolve_port_id(&self, target: &str) -> Result<String> {
+        if self.port_by_id.contains_key(target) {
+            return Ok(target.to_string());
+        }
+        let ids = self.name_to_ids.get(target).ok_or_else(|| {
+            Error::Resolution(format!("port '{}' not found in repository", target))
+        })?;
+        ids.iter()
+            .max_by(|a, b| {
+                let va = self.ports[self.port_by_id[*a]].version.clone();
+                let vb = self.ports[self.port_by_id[*b]].version.clone();
+                version_cmp(&va, &vb)
+            })
+            .cloned()
+            .ok_or_else(|| Error::Resolution(format!("port '{}' has no versions", target)))
+    }
+
+    fn visit(
+        &self,
+        port_id: &str,
+        is_root: bool,
+        state: &mut BTreeMap<String, VisitState>,
+        resolved: &mut Vec<BuildPlanItem>,
+    ) -> Result<()> {
+        match state.get(port_id) {
+            Some(VisitState::Done) => return Ok(()),
+            Some(VisitState::Visiting) => {
+                return Err(Error::Resolution(format!(
+                    "circular dependency involving port '{}'",
+                    port_id
+                )))
+            }
+            None => {}
+        }
+        state.insert(port_id.to_string(), VisitState::Visiting);
+
+        let position = *self
+            .port_by_id
+            .get(port_id)
+            .ok_or_else(|| Error::Resolution(format!("unknown port '{}'", port_id)))?;
+        let port = &self.ports[position];
+
+        let mut missing = BTreeSet::new();
+        let mut present = BTreeSet::new();
+        let mut dependencies: BTreeMap<String, DependencyArtifact> = BTreeMap::new();
+
+        for requirement in requirements_for(port, is_root) {
+            let expression = ResolvableExpression::parse(&requirement, false);
+            if expression.name.is_empty() {
+                continue;
+            }
+            if self.implicit.contains(&expression.name) {
+                present.insert(expression.name.clone());
+                continue;
+            }
+
+            if let Some(provider) = self.index.find(&expression) {
+                // A port may legitimately require one of its own sibling
+                // packages (for example `REQUIRES_devel` on the base package).
+                // Those are produced by the same job, so they are satisfied but
+                // must not become a downloaded dependency.
+                if provider.port_id.as_deref() == Some(port_id) {
+                    present.insert(provider.versioned_name());
+                    continue;
+                }
+
+                let provider_present = self.is_present(&provider);
+                if let Some(hpkg_name) = &provider.hpkg_name {
+                    dependencies.insert(
+                        provider.versioned_name(),
+                        DependencyArtifact {
+                            versioned_name: provider.versioned_name(),
+                            hpkg_name: hpkg_name.clone(),
+                            present: provider_present,
+                        },
+                    );
+                }
+                if provider_present {
+                    present.insert(provider.versioned_name());
+                    continue;
+                }
+                if let Some(provider_port_id) = &provider.port_id {
+                    self.visit(provider_port_id, false, state, resolved)?;
+                    missing.insert(provider.versioned_name());
+                } else {
+                    // A record without a port cannot be built.
+                    return Err(Error::Resolution(format!(
+                        "requirement '{}' of '{}' is not available and cannot be built",
+                        expression, port_id
+                    )));
+                }
+            } else if self.is_available(&expression.name) {
+                present.insert(expression.name.clone());
+            } else {
+                return Err(Error::Resolution(format!(
+                    "requirement '{}' of '{}' could not be resolved",
+                    expression, port_id
+                )));
+            }
+        }
+
+        let produces = port
+            .packages
+            .iter()
+            .filter(|package| !package.is_source())
+            .map(PackageArtifact::from_package)
+            .collect();
+
+        resolved.push(BuildPlanItem {
+            port_id: port.id(),
+            port_name: port.name.clone(),
+            version: port.version.clone(),
+            revision: port.recipe().map(|recipe| recipe.revision).unwrap_or(1),
+            category: port.category.clone(),
+            recipe_path: port.recipe_path.clone(),
+            produces,
+            dependencies: dependencies.into_values().collect(),
+            missing: missing.into_iter().collect(),
+            present: present.into_iter().collect(),
+        });
+
+        state.insert(port_id.to_string(), VisitState::Done);
+        Ok(())
+    }
+
+    fn is_present(&self, record: &PackageRecord) -> bool {
+        if record.present {
+            return true;
+        }
+        if self.available.contains(&record.versioned_name()) {
+            return true;
+        }
+        if let Some(hpkg) = &record.hpkg_name {
+            if self.available.contains(hpkg) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_available(&self, name: &str) -> bool {
+        self.available
+            .iter()
+            .any(|available| available == name || available.starts_with(&format!("{}-", name)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Done,
+}
+
+fn requirements_for(port: &Port, is_root: bool) -> Vec<String> {
+    let mut requirements = Vec::new();
+    let triple_name = port.effective_target_architecture.triple_as_name();
+    for package in &port.packages {
+        if package.is_source() {
+            continue;
+        }
+        requirements.extend(package.keys.build_requires.clone());
+        requirements.extend(package.keys.build_prerequires.clone());
+        if !is_root {
+            requirements.extend(package.keys.requires.clone());
+        }
+    }
+    requirements.extend(scriptlets::scriptlet_prerequirements(
+        triple_name.as_deref(),
+    ));
+    requirements.sort();
+    requirements.dedup();
+    requirements
+}
+
+/// Derive a versioned package name (`name-version`) from an `.hpkg` filename.
+pub fn versioned_name_from_hpkg(filename: &str) -> Option<String> {
+    let stem = filename.strip_suffix(".hpkg")?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _architecture = parts.next()?;
+    let revision = parts.next()?;
+    if !revision.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let name_and_version = parts.next()?;
+    Some(name_and_version.to_string())
+}
+
+/// Collect records for packages already present in a package directory.
+pub fn present_records(packages_dir: &std::path::Path) -> Vec<PackageRecord> {
+    let mut records = Vec::new();
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return records;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".DependencyInfo") {
+            if let Ok(info) = DependencyInfo::read(&path) {
+                records.push(PackageRecord::from_dependency_info(&info, true));
+            }
+        }
+    }
+    records
+}
+
+/// Parse an `.hpkg` by asking the `package` tool for its metadata.
+///
+/// This is used for system packages and for packages that were uploaded to the
+/// buildmaster without a `.DependencyInfo` sidecar.
+pub fn read_hpkg_record(
+    path: &std::path::Path,
+    package_command: &std::path::Path,
+) -> Option<PackageRecord> {
+    let output = Command::new(package_command)
+        .arg("list")
+        .arg("-i")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut name = None;
+    let mut version = None;
+    let mut architecture = None;
+    let mut provides = Vec::new();
+    let mut requires = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("name:") {
+            name = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("version:") {
+            version = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("architecture:") {
+            architecture = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("provides:") {
+            provides.push(Resolvable::parse(value.trim()));
+        } else if let Some(value) = line.strip_prefix("requires:") {
+            requires.push(value.trim().to_string());
+        }
+    }
+    let hpkg_name = path.file_name()?.to_string_lossy().to_string();
+    Some(PackageRecord {
+        name: name?,
+        version: version?,
+        architecture: architecture.unwrap_or_else(|| "unknown".to_string()),
+        provides,
+        requires,
+        build_requires: Vec::new(),
+        build_prerequires: Vec::new(),
+        test_requires: Vec::new(),
+        hpkg_name: Some(hpkg_name),
+        port_id: None,
+        extension: None,
+        present: true,
+    })
+}
+
+/// Sources that are based on a package (rather than a URL).
+pub fn is_source_package_source(spec: &SourceSpec) -> bool {
+    spec.uris
+        .iter()
+        .any(|uri| uri.to_ascii_lowercase().starts_with("pkg:"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provide(value: &str) -> Resolvable {
+        Resolvable::parse(value)
+    }
+
+    fn expression(value: &str) -> ResolvableExpression {
+        ResolvableExpression::parse(value, false)
+    }
+
+    #[test]
+    fn expression_matches_versions() {
+        let lib = provide("lib:libfoo = 1.2.3");
+        assert!(expression("lib:libfoo >= 1.0").matches_provide(&lib));
+        assert!(expression("lib:libfoo >= 1.2.3").matches_provide(&lib));
+        assert!(!expression("lib:libfoo >= 2.0").matches_provide(&lib));
+        assert!(expression("lib:libfoo == 1.2.3").matches_provide(&lib));
+        assert!(!expression("lib:libfoo == 1.2").matches_provide(&lib));
+        assert!(expression("lib:libfoo").matches_provide(&lib));
+        assert!(!expression("lib:libbar").matches_provide(&lib));
+    }
+
+    #[test]
+    fn base_qualifier_is_recorded() {
+        let expr = expression("foo == 1.0 base");
+        assert!(expr.base);
+        assert_eq!(expr.name, "foo");
+    }
+
+    #[test]
+    fn versioned_name_from_hpkg_strips_revision_and_arch() {
+        assert_eq!(
+            versioned_name_from_hpkg("foo-1.2-3-x86_64.hpkg").as_deref(),
+            Some("foo-1.2")
+        );
+        assert_eq!(
+            versioned_name_from_hpkg("foo_bar-2.0-1-any.hpkg").as_deref(),
+            Some("foo_bar-2.0")
+        );
+        assert_eq!(versioned_name_from_hpkg("not-a-package.txt"), None);
+    }
+
+    #[test]
+    fn provides_index_prefers_present_packages() {
+        let mut index = ProvidesIndex::new();
+        let mut recipe = PackageRecord {
+            name: "foo".into(),
+            version: "1.0".into(),
+            architecture: "x86_64".into(),
+            provides: vec![provide("foo = 1.0")],
+            requires: Vec::new(),
+            build_requires: Vec::new(),
+            build_prerequires: Vec::new(),
+            test_requires: Vec::new(),
+            hpkg_name: Some("foo-1.0-1-x86_64.hpkg".into()),
+            port_id: Some("foo-1.0".into()),
+            extension: Some(String::new()),
+            present: false,
+        };
+        index.add(recipe.clone());
+        recipe.present = true;
+        recipe.hpkg_name = None;
+        index.add(recipe);
+
+        let found = index.find(&expression("foo >= 1.0")).unwrap();
+        assert!(found.present);
+    }
+}

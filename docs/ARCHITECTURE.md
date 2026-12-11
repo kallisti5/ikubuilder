@@ -1,0 +1,225 @@
+# Architecture
+
+## Goals
+
+1. Keep HaikuPorts recipes and package formats working.
+2. Make the buildmaster a long-running, observable service instead of a script
+   that restarts a one-shot process.
+3. Keep the code modular and typed so behaviour is testable and predictable.
+4. Produce static binaries that can bootstrap on a new architecture without a
+   Python/OpenSSL/SQLite/CMake runtime.
+
+## Crate graph
+
+```
+ikuporter-protocol
+        ▲          ▲
+        │          │
+ikuporter-buildmaster  ikuporter-builder
+        ▲          ▲
+        └── ikuporter-core ──┘
+                ▲
+             ikuporter
+```
+
+`ikuporter-core` has no server or CLI dependencies. `ikuporter-protocol` only
+contains serde types and the UUID types used on the wire. The three binaries are
+thin shells around the core and protocol.
+
+## The recipe boundary
+
+Recipes are bash scripts. They assign attributes such as `SUMMARY`,
+`ARCHITECTURES`, `PROVIDES` and `SOURCE_URI`, define package extensions with
+suffixes (`PROVIDES_devel`, `SUMMARY_doc`, ...), and define phase functions
+(`PATCH`, `BUILD`, `INSTALL`, `TEST`).
+
+`ikuporter` keeps that contract:
+
+1. `Port::parse` builds the shell environment for the port (architecture,
+   secondary-arch suffix, configure directories, revision placeholders, ...).
+2. `recipe_parser::parse_recipe` writes a prepared copy of the recipe with
+   `updateRevisionVariables` injected after `REVISION`.
+3. `bash` sources it and prints every supported key. This is the same technique
+   HaikuPorter uses.
+4. The output is grouped into `(extension, key, index)` triples and converted to
+   the typed `Recipe`, `PackageKeys` and `SourceSpec` structures.
+5. Inheritance rules are applied: `Extendable::No` attributes belong to the
+   port, `Inherited` attributes fall back to the base package (with `SUMMARY`
+   suffixes), and `Default` attributes reset per package.
+
+The boundary is explicit: the rest of the code never parses shell.
+
+### Persistent recipe cache
+
+Parsing thousands of recipes is expensive. Parsed recipes are serialized to
+`<repository>/recipeCache/<name>-<version>-<arch>[-<secondary>]-<cross|native>.json`
+together with the recipe's mtime in nanoseconds. A cache hit is used only when
+the path and mtime match. On a current HaikuPorts checkout this changes a cold
+dependency plan from ~70 seconds to ~2 seconds.
+
+## Ports tree and repository
+
+`Repository::scan` indexes `tree/<category>/<port>/<name>-<version>.recipe`
+without evaluating recipes. The active version of a port is found lazily by
+walking versions newest-first, parsing candidates and asking whether they are
+buildable on the target architecture.
+
+`Repository` owns:
+
+* `entries: id -> PortEntry` and `versions: name -> [version]`
+* the in-memory and on-disk recipe caches
+* the active-version cache
+* the package-name index used by `search-packages`
+* the cached records of packages already present on disk
+
+## Dependency planning
+
+Two layers exist:
+
+**`ProvidesIndex`** maps provide names to package records. Records come from
+parsed recipes, `.DependencyInfo` sidecars and, when a `package` tool is
+available, `.hpkg` metadata. A record says whether it is already `present`.
+
+**`BuildGraph`** resolves a target list into an ordered `Vec<BuildPlanItem>`.
+For every requirement (build-requires, build-prerequires, scriptlet
+prerequirements, plus runtime requires of non-root dependencies) it:
+
+1. checks platform implicit provides (`haiku`, `cmd:bash`, ...);
+2. finds a provider in the index;
+3. treats a provider from the same port as satisfied (sibling packages are built
+   by the same job);
+4. treats a provider with an existing package as `present`;
+5. otherwise recurses into the provider port, records the package as `missing`,
+   and appends the provider before the requester.
+
+The result feeds both the CLI (`ikuporter deps`, `ikuporter build`) and the
+server scheduler. Cycles currently produce a clear error; bootstrap cycle
+untangling is a planned extension.
+
+## Build pipeline
+
+`build::build_port` has deliberately small stages:
+
+```
+prepare sources → populate additional files → stage install tree
+    → PATCH → BUILD → INSTALL → TEST
+    → package create → .DependencyInfo → move into packages/
+```
+
+Sources are fetched from `http(s)`, `file://` or git, validated with SHA-256,
+unpacked with the system archive tools, and patched with `git apply`/`git am`
+(or `patch` when git mode is disabled).
+
+### Staged install
+
+HaikuPorter uses build packages and a packagefs chroot so that `$prefix` points
+at a real install tree. `ikuporter` currently uses a *staged install*:
+
+* each package receives a private directory under `work-<name>-<version>/packaging`;
+* `$prefix`, `$libDir`, `$includeDir`, ... are redirected into that tree;
+* `$portPackageLinksDir` is redirected to a staging `packages/` tree, so
+  `packageEntries`, `getPackagePrefix` and the usual recipe helpers work;
+* `package create` runs on the staged directory.
+
+This keeps the pipeline usable without build packages and gives a natural place
+to insert a sandbox provider later. That provider will run the same stages in a
+chroot/packagefs and only change how the environment is prepared and entered.
+
+Work directories include the port name (`work-<name>-<version>`), not just the
+version, so two ports with the same version cannot share build flags.
+
+## Platform abstraction
+
+`platform::Platform` knows whether it is running on Haiku, a Unix host, or as a
+buildmaster. It resolves `finddir` constants (using `/bin/finddir` on Haiku),
+computes cross-sysroot paths, and exposes implicit provides. This keeps
+platform-specific knowledge out of the planner.
+
+## Static-binary constraints
+
+The dependency set was chosen to stay pure Rust where it matters:
+
+* `ureq` (pinned to 3.5.x) uses `ring` rather than `aws-lc-rs`; 3.6 switched the
+  default provider to a C/CMake build.
+* HTTP/TLS is rustls-based; no OpenSSL.
+* The server uses axum/tokio/hyper, all pure Rust.
+* State is JSON plus files; there is no SQLite/libpq dependency.
+* Archive handling shells out to `tar`/`unzip`/`7za`/`lzip`, keeping compression
+  crates out of the binary.
+
+`cargo build --target x86_64-unknown-linux-musl` produces
+`static-pie linked` executables.
+
+## Buildmaster
+
+The server is a tokio/axum application around a `State` value protected by an
+`RwLock`:
+
+```rust
+State {
+    builders:  id -> BuilderInfo,
+    jobs:      id -> BuildJob,
+    runs:      id -> BuildRun,
+    available: set of versioned package names,
+    processed_revision, build_status, ...
+}
+```
+
+Every mutation is persisted to `state.json` with an atomic write. Logs are
+append-only files per job; packages are files in `<data-dir>/packages`.
+
+### Scheduling
+
+`apply_plan` converts `BuildPlanItem`s into `BuildJob`s. A job is `Ready` when
+`missing` is empty, otherwise `Blocked`. `recompute_ready` promotes blocked jobs
+when all missing package names are in `available`.
+
+`claim` picks the oldest ready job for the builder's target architecture and
+moves it to `Assigned`. Heartbeats move it to `Running` and refresh the lease. A
+background ticker marks builders lost after the heartbeat timeout, requeues
+their jobs up to `--max-attempts`, and fails them after that.
+
+On success the server verifies that every expected `.hpkg` was uploaded (and
+checks optional size/SHA-256 metadata), adds the produced versioned names to
+`available`, and promotes dependents. On failure it marks direct and transitive
+dependents `Lost`.
+
+### Pull-based protocol
+
+Builders are clients; the server is the only listener. The protocol is in
+`ikuporter-protocol`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/v1/builders/register` | register/re-register |
+| POST | `/api/v1/builders/{id}/heartbeat` | lease + cancellation |
+| POST | `/api/v1/jobs/claim` | claim the next ready job |
+| POST | `/api/v1/jobs/{id}/log` | append a log chunk |
+| PUT | `/api/v1/jobs/{id}/artifacts/{name}` | upload an `.hpkg` |
+| POST | `/api/v1/jobs/{id}/complete` | success/failure and metadata |
+| GET | `/api/v1/packages/{name}` | download a dependency |
+| POST | `/api/v1/enqueue` | enqueue ports/everything/changed |
+| GET | `/api/v1/status` | dashboard/status snapshot |
+
+An optional shared token is checked through `Authorization: Bearer ...` or
+`X-Ikuporter-Token`.
+
+## Error handling
+
+The core uses a single `Error` enum with context helpers. Build steps add path
+and command context; recipe evaluation adds the recipe path. Shell commands
+capture stdout/stderr and fail with both streams so remote build failures are
+diagnosable from the logged message. The binaries use `anyhow` at the edge and
+print a clean `ikuporter: ...` message.
+
+## Extension points
+
+* **Sandbox provider** — wrap `build_port` stages in a chroot/packagefs.
+* **Repository publishing** — add `package_repo create` and signing to the
+  server's repository mode.
+* **Storage backend** — replace the local package directory with an S3-compatible
+  store behind the `Store` API.
+* **Scheduler policies** — priorities, per-builder labels/tags and cycle
+  untangling live in the scheduler, not the protocol.
+* **More CLI parity** — `why`, `extract-patchset`, source-package rigging and
+  bootstrap mode are incremental additions on top of the existing model.

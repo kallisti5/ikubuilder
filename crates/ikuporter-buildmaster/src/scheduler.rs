@@ -1,0 +1,786 @@
+//! Scheduling: turning a build plan into jobs and driving their lifecycle.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+use std::process::Command;
+
+use ikuporter_core::dependency::BuildPlanItem;
+use ikuporter_core::repository::Repository;
+use ikuporter_core::util;
+use ikuporter_protocol::{
+    ArtifactSpec, BuildJob, BuildRun, BuilderInfo, BuilderRegistration, BuilderState, EnqueueMode,
+    EnqueueRequest, EnqueueResponse, JobCompletion, JobSpec, JobState, PackageRef, SkippedPort,
+};
+use uuid::Uuid;
+
+use crate::state::{State, Store};
+
+/// Read the ports tree's git origin and HEAD.
+pub fn git_tree_info(tree: &Path) -> (String, String) {
+    let origin = Command::new("git")
+        .arg("remote")
+        .arg("get-url")
+        .arg("origin")
+        .current_dir(tree)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let head = Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(tree)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    (origin, head)
+}
+
+/// Files changed since `from` according to git.
+pub fn changed_files(tree: &Path, from: &str) -> ikuporter_core::Result<Vec<String>> {
+    let output = Command::new("git")
+        .arg("diff-tree")
+        .arg("-z")
+        .arg("-r")
+        .arg("--name-only")
+        .arg("--diff-filter=ACMTR")
+        .arg(format!("{}..HEAD", from))
+        .current_dir(tree)
+        .output()
+        .map_err(ikuporter_core::Error::Io)?;
+    if !output.status.success() {
+        return Err(ikuporter_core::Error::msg(format!(
+            "git diff-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+/// Determine the list of target ports for an enqueue request.
+pub fn compute_targets(
+    repository: &Repository,
+    request: &EnqueueRequest,
+    processed_revision: Option<&str>,
+) -> ikuporter_core::Result<Vec<String>> {
+    let tree = &repository.config.tree_path;
+    match request.mode {
+        EnqueueMode::Ports => Ok(request.ports.clone()),
+        EnqueueMode::Everything => Ok(repository
+            .active_ports()?
+            .into_iter()
+            .map(|port| port.name)
+            .collect()),
+        EnqueueMode::Repository => Ok(Vec::new()),
+        EnqueueMode::Changed => {
+            let from = request
+                .revision
+                .clone()
+                .or_else(|| processed_revision.map(ToString::to_string));
+            let Some(from) = from else {
+                // No baseline: behave like "everything".
+                return Ok(repository
+                    .active_ports()?
+                    .into_iter()
+                    .map(|port| port.name)
+                    .collect());
+            };
+            let files = changed_files(tree, &from)?;
+            let paths: Vec<_> = files.into_iter().map(|file| tree.join(file)).collect();
+            repository.ports_for_files(&paths)
+        }
+    }
+}
+
+/// Add a computed plan to the server state.
+pub fn apply_plan(
+    state: &mut State,
+    store: &Store,
+    plan: Vec<BuildPlanItem>,
+    request: &EnqueueRequest,
+    repository: &Repository,
+    now: u64,
+) -> ikuporter_core::Result<EnqueueResponse> {
+    let run_id = Uuid::new_v4();
+    let mut skipped = Vec::new();
+    let mut job_ids = Vec::new();
+    let tree = &repository.config.tree_path;
+
+    for item in plan {
+        if state
+            .jobs
+            .values()
+            .any(|job| job.spec.port_id == item.port_id && !job.state.is_terminal())
+        {
+            skipped.push(SkippedPort {
+                port: item.port_id.clone(),
+                reason: "already queued or building".to_string(),
+            });
+            continue;
+        }
+
+        let already_available = !request.force
+            && !item.produces.is_empty()
+            && item
+                .produces
+                .iter()
+                .all(|artifact| state.available.contains(&artifact.versioned_name));
+        if already_available {
+            state.available.extend(
+                item.produces
+                    .iter()
+                    .map(|artifact| artifact.versioned_name.clone()),
+            );
+            skipped.push(SkippedPort {
+                port: item.port_id.clone(),
+                reason: "all packages already exist (revision bump required)".to_string(),
+            });
+            continue;
+        }
+
+        let recipe_path = item
+            .recipe_path
+            .strip_prefix(tree)
+            .unwrap_or(&item.recipe_path)
+            .display()
+            .to_string();
+
+        let artifacts: Vec<ArtifactSpec> = item
+            .produces
+            .iter()
+            .map(|artifact| ArtifactSpec {
+                name: artifact.name.clone(),
+                version: artifact.version.clone(),
+                versioned_name: artifact.versioned_name.clone(),
+                hpkg_name: artifact.hpkg_name.clone(),
+                architecture: artifact.architecture.clone(),
+                extension: artifact.extension.clone(),
+            })
+            .collect();
+
+        let spec = JobSpec {
+            port_id: item.port_id.clone(),
+            port_name: item.port_name.clone(),
+            version: item.version.clone(),
+            revision: item.revision,
+            category: item.category.clone(),
+            recipe_path,
+            target_architecture: repository.platform.target_architecture.to_string(),
+            secondary_architecture: None,
+            tree_revision: if state.ports_tree_head.is_empty() {
+                None
+            } else {
+                Some(state.ports_tree_head.clone())
+            },
+            artifacts,
+            dependencies: item
+                .dependencies
+                .iter()
+                .map(|dependency| PackageRef {
+                    versioned_name: dependency.versioned_name.clone(),
+                    hpkg_name: dependency.hpkg_name.clone(),
+                    present: dependency.present,
+                })
+                .collect(),
+            produces: item
+                .produces
+                .iter()
+                .map(|artifact| artifact.versioned_name.clone())
+                .collect(),
+            missing: item.missing.clone(),
+            present: item.present.clone(),
+        };
+
+        let initial = if spec.missing.is_empty() {
+            JobState::Ready
+        } else {
+            JobState::Blocked
+        };
+        let job = BuildJob::new(spec, initial, now);
+        job_ids.push(job.id);
+        state.jobs.insert(job.id, job);
+    }
+
+    let effective_revision = request.revision.clone().or_else(|| {
+        if state.ports_tree_head.is_empty() {
+            None
+        } else {
+            Some(state.ports_tree_head.clone())
+        }
+    });
+
+    let mut run = BuildRun {
+        id: run_id,
+        mode: request.mode,
+        created_at: now,
+        finished_at: None,
+        revision: effective_revision.clone(),
+        job_ids: job_ids.clone(),
+    };
+    // A changed run with no jobs has nothing to wait for; its revision can be
+    // recorded immediately.
+    if request.mode == EnqueueMode::Changed && job_ids.is_empty() {
+        run.finished_at = Some(now);
+        if let Some(revision) = effective_revision {
+            state.processed_revision = Some(revision);
+        }
+    }
+    state.runs.insert(run_id, run);
+
+    recompute_ready(state, now);
+    state.build_status = if job_ids.is_empty() {
+        "idle".to_string()
+    } else {
+        "queued".to_string()
+    };
+    store.save(state)?;
+
+    Ok(EnqueueResponse {
+        run_id,
+        jobs: job_ids.len(),
+        skipped,
+    })
+}
+
+/// Move blocked jobs to ready once all of their missing packages are
+/// available.
+pub fn recompute_ready(state: &mut State, now: u64) {
+    let available = state.available.clone();
+    for job in state.jobs.values_mut() {
+        if job.state == JobState::Blocked
+            && job.spec.missing.iter().all(|name| available.contains(name))
+        {
+            job.state = JobState::Ready;
+            job.updated_at = now;
+        }
+    }
+}
+
+/// Register (or re-register) a builder.
+pub fn register_builder(
+    state: &mut State,
+    store: &Store,
+    registration: BuilderRegistration,
+    now: u64,
+) -> ikuporter_core::Result<BuilderInfo> {
+    let existing = state
+        .builders
+        .values()
+        .find(|builder| builder.name == registration.name)
+        .map(|builder| builder.id);
+
+    let id = existing.unwrap_or_else(Uuid::new_v4);
+    let info = BuilderInfo {
+        id,
+        name: registration.name,
+        hostname: registration.hostname,
+        architecture: registration.architecture,
+        target_architecture: registration.target_architecture,
+        secondary_architectures: registration.secondary_architectures,
+        capacity: registration.capacity.max(1),
+        labels: registration.labels,
+        registered_at: existing
+            .and_then(|id| state.builders.get(&id))
+            .map(|builder| builder.registered_at)
+            .unwrap_or(now),
+        last_seen: now,
+        state: BuilderState::Online,
+        current_job: state
+            .builders
+            .get(&id)
+            .and_then(|builder| builder.current_job),
+        completed_jobs: state
+            .builders
+            .get(&id)
+            .map(|builder| builder.completed_jobs)
+            .unwrap_or(0),
+        failed_jobs: state
+            .builders
+            .get(&id)
+            .map(|builder| builder.failed_jobs)
+            .unwrap_or(0),
+    };
+    state.builders.insert(id, info.clone());
+    store.save(state)?;
+    Ok(info)
+}
+
+/// Claim the next ready job for a builder.
+pub fn claim(
+    state: &mut State,
+    store: &Store,
+    builder_id: Uuid,
+    now: u64,
+) -> ikuporter_core::Result<Option<BuildJob>> {
+    let Some(builder) = state.builders.get(&builder_id).cloned() else {
+        return Err(ikuporter_core::Error::msg("unknown builder"));
+    };
+    if builder.state == BuilderState::Lost {
+        return Err(ikuporter_core::Error::msg("builder is marked lost"));
+    }
+    if builder.current_job.is_some() {
+        return Ok(None);
+    }
+
+    let mut candidates: Vec<&BuildJob> = state
+        .jobs
+        .values()
+        .filter(|job| job.state == JobState::Ready)
+        .filter(|job| {
+            builder.target_architecture.is_empty()
+                || job.spec.target_architecture == builder.target_architecture
+        })
+        .collect();
+    candidates.sort_by_key(|job| (job.created_at, job.spec.port_id.clone()));
+
+    let Some(job) = candidates.first().cloned().cloned() else {
+        // Keep the builder alive even when there is nothing to do.
+        if let Some(builder) = state.builders.get_mut(&builder_id) {
+            builder.last_seen = now;
+        }
+        store.save(state)?;
+        return Ok(None);
+    };
+
+    let job_id = job.id;
+    if let Some(job) = state.jobs.get_mut(&job_id) {
+        job.state = JobState::Assigned;
+        job.assigned_to = Some(builder_id);
+        job.attempts += 1;
+        job.updated_at = now;
+    }
+    if let Some(builder) = state.builders.get_mut(&builder_id) {
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+        builder.last_seen = now;
+    }
+    store.save(state)?;
+    Ok(state.jobs.get(&job_id).cloned())
+}
+
+/// Record a heartbeat from a builder.
+pub fn heartbeat(
+    state: &mut State,
+    store: &Store,
+    builder_id: Uuid,
+    current_job: Option<Uuid>,
+    now: u64,
+) -> ikuporter_core::Result<bool> {
+    let Some(builder) = state.builders.get_mut(&builder_id) else {
+        return Err(ikuporter_core::Error::msg("unknown builder"));
+    };
+    builder.last_seen = now;
+    if builder.state == BuilderState::Lost {
+        builder.state = BuilderState::Online;
+    }
+
+    let mut cancel = false;
+    if let Some(job_id) = current_job {
+        match state.jobs.get_mut(&job_id) {
+            Some(job) if job.assigned_to == Some(builder_id) => {
+                job.updated_at = now;
+                if job.state == JobState::Assigned {
+                    job.state = JobState::Running;
+                    job.started_at = Some(now);
+                }
+                builder.state = BuilderState::Busy;
+                builder.current_job = Some(job_id);
+            }
+            _ => cancel = true,
+        }
+    }
+    store.save(state)?;
+    Ok(cancel)
+}
+
+/// Append a log chunk for a job.
+pub fn append_log(
+    state: &mut State,
+    store: &Store,
+    job_id: Uuid,
+    sequence: u64,
+    lines: Vec<String>,
+    now: u64,
+) -> ikuporter_core::Result<()> {
+    let job = state
+        .jobs
+        .get_mut(&job_id)
+        .ok_or_else(|| ikuporter_core::Error::msg("unknown job"))?;
+    job.log_lines += lines.len() as u64;
+    job.updated_at = now;
+    store.append_log(job_id, sequence, &lines)?;
+    store.save(state)?;
+    Ok(())
+}
+
+/// Complete (successfully or not) a job.
+pub fn complete(
+    state: &mut State,
+    store: &Store,
+    builder_id: Uuid,
+    job_id: Uuid,
+    completion: JobCompletion,
+    now: u64,
+) -> ikuporter_core::Result<()> {
+    let job = state
+        .jobs
+        .get(&job_id)
+        .cloned()
+        .ok_or_else(|| ikuporter_core::Error::msg("unknown job"))?;
+    if job.assigned_to != Some(builder_id) {
+        return Err(ikuporter_core::Error::msg(
+            "job is not assigned to this builder",
+        ));
+    }
+    if job.state.is_terminal() {
+        return Ok(());
+    }
+
+    let mut success = completion.success;
+    let mut error = completion.error.clone();
+
+    if success {
+        // Verify that every expected package arrived and matches its metadata.
+        for artifact in &job.spec.artifacts {
+            let path = match store.artifact_path(&artifact.hpkg_name) {
+                Ok(path) => path,
+                Err(artifact_error) => {
+                    success = false;
+                    error = Some(artifact_error.to_string());
+                    break;
+                }
+            };
+            if !path.is_file() {
+                success = false;
+                error = Some(format!("missing artifact {}", artifact.hpkg_name));
+                break;
+            }
+            if let Some(meta) = completion
+                .artifacts
+                .iter()
+                .find(|meta| meta.hpkg_name == artifact.hpkg_name)
+            {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if meta.size != 0 && size != meta.size {
+                    success = false;
+                    error = Some(format!(
+                        "artifact {} has size {}, expected {}",
+                        artifact.hpkg_name, size, meta.size
+                    ));
+                    break;
+                }
+                if !meta.sha256.is_empty() {
+                    let actual = util::sha256_file(&path)?;
+                    if !actual.eq_ignore_ascii_case(&meta.sha256) {
+                        success = false;
+                        error = Some(format!("artifact {} checksum mismatch", artifact.hpkg_name));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(job) = state.jobs.get_mut(&job_id) {
+        job.finished_at = Some(now);
+        job.updated_at = now;
+        job.error = error.clone();
+        if success {
+            job.state = JobState::Succeeded;
+            let produces = job.spec.produces.clone();
+            state.available.extend(produces);
+        } else {
+            job.state = JobState::Failed;
+        }
+    }
+
+    if let Some(builder) = state.builders.get_mut(&builder_id) {
+        builder.current_job = None;
+        builder.state = BuilderState::Online;
+        builder.last_seen = now;
+        if success {
+            builder.completed_jobs += 1;
+        } else {
+            builder.failed_jobs += 1;
+        }
+    }
+
+    if !success {
+        propagate_lost(state, &job_id, now);
+    }
+    recompute_ready(state, now);
+    finish_runs(state, now);
+    update_build_status(state);
+    store.save(state)?;
+    Ok(())
+}
+
+/// Mark jobs that depend on a failed job as lost, transitively.
+fn propagate_lost(state: &mut State, failed_job_id: &Uuid, now: u64) {
+    let mut lost_packages: BTreeSet<String> = state
+        .jobs
+        .get(failed_job_id)
+        .map(|job| job.spec.produces.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let mut queue: VecDeque<String> = lost_packages.iter().cloned().collect();
+    while let Some(package) = queue.pop_front() {
+        let affected: Vec<Uuid> = state
+            .jobs
+            .values()
+            .filter(|job| {
+                matches!(job.state, JobState::Blocked | JobState::Ready)
+                    && job.spec.missing.contains(&package)
+            })
+            .map(|job| job.id)
+            .collect();
+        for job_id in affected {
+            if let Some(job) = state.jobs.get_mut(&job_id) {
+                job.state = JobState::Lost;
+                job.updated_at = now;
+                job.finished_at = Some(now);
+                job.error = Some(format!("dependency '{}' failed to build", package));
+                for produced in &job.spec.produces {
+                    if lost_packages.insert(produced.clone()) {
+                        queue.push_back(produced.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn finish_runs(state: &mut State, now: u64) {
+    let terminal: BTreeSet<Uuid> = state
+        .jobs
+        .values()
+        .filter(|job| job.state.is_terminal())
+        .map(|job| job.id)
+        .collect();
+    let succeeded: BTreeSet<Uuid> = state
+        .jobs
+        .values()
+        .filter(|job| job.state == JobState::Succeeded)
+        .map(|job| job.id)
+        .collect();
+
+    let mut processed_revision = None;
+    for run in state.runs.values_mut() {
+        if run.finished_at.is_none()
+            && !run.job_ids.is_empty()
+            && run.job_ids.iter().all(|id| terminal.contains(id))
+        {
+            run.finished_at = Some(now);
+        }
+
+        if run.mode == EnqueueMode::Changed
+            && run.finished_at.is_some()
+            && run.job_ids.iter().all(|id| succeeded.contains(id))
+        {
+            if let Some(revision) = &run.revision {
+                processed_revision = Some(revision.clone());
+            }
+        }
+    }
+    if let Some(revision) = processed_revision {
+        state.processed_revision = Some(revision);
+    }
+}
+
+fn update_build_status(state: &mut State) {
+    let counts = state.counts();
+    state.build_status = if counts.assigned + counts.running > 0 {
+        "building".to_string()
+    } else if counts.ready + counts.blocked > 0 {
+        "queued".to_string()
+    } else if counts.failed + counts.lost > 0 {
+        "complete (with failures)".to_string()
+    } else if counts.total == 0 {
+        "idle".to_string()
+    } else {
+        "complete".to_string()
+    };
+}
+
+/// Requeue jobs whose builders have gone away.
+pub fn expire_leases(
+    state: &mut State,
+    store: &Store,
+    now: u64,
+    heartbeat_timeout: u64,
+    max_attempts: u32,
+) -> ikuporter_core::Result<bool> {
+    let stale: Vec<Uuid> = state
+        .builders
+        .values()
+        .filter(|builder| {
+            builder.state != BuilderState::Lost
+                && now.saturating_sub(builder.last_seen) > heartbeat_timeout
+        })
+        .map(|builder| builder.id)
+        .collect();
+
+    if stale.is_empty() {
+        return Ok(false);
+    }
+
+    let stale_set: BTreeSet<Uuid> = stale.iter().copied().collect();
+    for builder in state.builders.values_mut() {
+        if stale_set.contains(&builder.id) {
+            builder.state = BuilderState::Lost;
+        }
+    }
+
+    let orphaned: Vec<Uuid> = state
+        .jobs
+        .values()
+        .filter(|job| {
+            job.state.is_active()
+                && job
+                    .assigned_to
+                    .map(|id| stale_set.contains(&id))
+                    .unwrap_or(true)
+        })
+        .map(|job| job.id)
+        .collect();
+
+    let mut failed = Vec::new();
+    for job_id in orphaned {
+        if let Some(job) = state.jobs.get_mut(&job_id) {
+            job.assigned_to = None;
+            job.updated_at = now;
+            if job.attempts >= max_attempts {
+                job.state = JobState::Failed;
+                job.finished_at = Some(now);
+                job.error = Some("builder lost too many times".to_string());
+                failed.push(job_id);
+            } else {
+                job.state = JobState::Ready;
+            }
+        }
+    }
+    for builder in state.builders.values_mut() {
+        if stale_set.contains(&builder.id) {
+            builder.current_job = None;
+        }
+    }
+    for job_id in failed {
+        propagate_lost(state, &job_id, now);
+    }
+    finish_runs(state, now);
+
+    update_build_status(state);
+    store.save(state)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_job(port: &str, state: JobState, missing: &[&str], produces: &[&str]) -> BuildJob {
+        let spec = JobSpec {
+            port_id: format!("{}-1.0", port),
+            port_name: port.to_string(),
+            version: "1.0".to_string(),
+            revision: 1,
+            category: "test".to_string(),
+            recipe_path: format!("test/{}/1.0.recipe", port),
+            target_architecture: "x86_64".to_string(),
+            secondary_architecture: None,
+            tree_revision: None,
+            artifacts: Vec::new(),
+            dependencies: Vec::new(),
+            produces: produces.iter().map(|value| value.to_string()).collect(),
+            missing: missing.iter().map(|value| value.to_string()).collect(),
+            present: Vec::new(),
+        };
+        BuildJob::new(spec, state, 0)
+    }
+
+    #[test]
+    fn ready_promotion_waits_for_missing_packages() {
+        let mut state = State::default();
+        let job = make_job("bar", JobState::Blocked, &["foo-1.0"], &["bar-1.0"]);
+        let id = job.id;
+        state.jobs.insert(id, job);
+
+        recompute_ready(&mut state, 1);
+        assert_eq!(state.jobs[&id].state, JobState::Blocked);
+
+        state.available.insert("foo-1.0".to_string());
+        recompute_ready(&mut state, 2);
+        assert_eq!(state.jobs[&id].state, JobState::Ready);
+    }
+
+    #[test]
+    fn failed_dependencies_mark_dependents_lost_transitively() {
+        let mut state = State::default();
+
+        let failed = make_job("foo", JobState::Failed, &[], &["foo-1.0"]);
+        let failed_id = failed.id;
+        state.jobs.insert(failed_id, failed);
+
+        let direct = make_job("bar", JobState::Blocked, &["foo-1.0"], &["bar-1.0"]);
+        let direct_id = direct.id;
+        state.jobs.insert(direct_id, direct);
+
+        let indirect = make_job("baz", JobState::Blocked, &["bar-1.0"], &["baz-1.0"]);
+        let indirect_id = indirect.id;
+        state.jobs.insert(indirect_id, indirect);
+
+        propagate_lost(&mut state, &failed_id, 1);
+
+        assert_eq!(state.jobs[&direct_id].state, JobState::Lost);
+        assert_eq!(state.jobs[&indirect_id].state, JobState::Lost);
+    }
+
+    #[test]
+    fn changed_revision_advances_only_after_success() {
+        let mut state = State::default();
+        let job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        state.jobs.insert(job_id, job);
+
+        let run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            finished_at: None,
+            revision: Some("abc123".to_string()),
+            job_ids: vec![job_id],
+        };
+        state.runs.insert(run.id, run);
+
+        finish_runs(&mut state, 1);
+        assert_eq!(state.processed_revision.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn changed_revision_does_not_advance_after_failure() {
+        let mut state = State::default();
+        let job = make_job("foo", JobState::Failed, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        state.jobs.insert(job_id, job);
+
+        let run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            finished_at: None,
+            revision: Some("def456".to_string()),
+            job_ids: vec![job_id],
+        };
+        state.runs.insert(run.id, run);
+
+        finish_runs(&mut state, 1);
+        assert_eq!(state.processed_revision, None);
+    }
+}
