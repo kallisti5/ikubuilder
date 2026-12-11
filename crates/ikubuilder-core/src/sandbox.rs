@@ -201,31 +201,7 @@ impl Sandbox {
         port: &Port,
         host_variables: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        let root = port.work_dir.display().to_string();
-        let mut variables = host_variables.clone();
-        if !root.is_empty() {
-            for value in variables.values_mut() {
-                *value = value.replace(&root, "");
-            }
-        }
-
-        let revisioned_name = port.revisioned_name();
-        variables.insert("workDir".to_string(), "/".to_string());
-        variables.insert("portBaseDir".to_string(), "/".to_string());
-        variables.insert("fileToParse".to_string(), "/port.recipe".to_string());
-        variables.insert(
-            "portPackageLinksDir".to_string(),
-            format!("/packages/{}", revisioned_name),
-        );
-        variables.insert(
-            "prefix".to_string(),
-            format!("/packages/{}/.self", revisioned_name),
-        );
-        variables.insert(
-            "sysconfDir".to_string(),
-            format!("/packages/{}/.self/settings", revisioned_name),
-        );
-        variables
+        rewrite_sandbox_variables(&port.work_dir, &port.revisioned_name(), host_variables)
     }
 
     /// Run a recipe action script inside the chroot.
@@ -309,7 +285,79 @@ impl Sandbox {
     }
 }
 
+fn rewrite_sandbox_variables(
+    root: &Path,
+    revisioned_name: &str,
+    host_variables: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let root_text = root.display().to_string();
+    let old_prefix = host_variables.get("prefix").cloned().unwrap_or_default();
+    let old_prefix_inner = if root_text.is_empty() {
+        old_prefix.clone()
+    } else {
+        old_prefix.replace(&root_text, "")
+    };
+    let new_prefix = format!("/packages/{}/.self", revisioned_name);
+
+    let mut variables = host_variables.clone();
+    for value in variables.values_mut() {
+        if !root_text.is_empty() {
+            *value = value.replace(&root_text, "");
+        }
+        // Rewrite every prefix-derived directory (libDir, developDir, ...),
+        // not just `prefix`, so helpers such as packageEntries see paths below
+        // the sandbox package prefix.
+        if !old_prefix_inner.is_empty() {
+            *value = value.replace(&old_prefix_inner, &new_prefix);
+        }
+    }
+
+    variables.insert("workDir".to_string(), "/".to_string());
+    variables.insert("portBaseDir".to_string(), "/".to_string());
+    variables.insert("fileToParse".to_string(), "/port.recipe".to_string());
+    variables.insert(
+        "portPackageLinksDir".to_string(),
+        format!("/packages/{}", revisioned_name),
+    );
+    variables.insert("prefix".to_string(), new_prefix.clone());
+    variables.insert("sysconfDir".to_string(), format!("{}/settings", new_prefix));
+    variables
+}
+
 fn package_filename(path: &Path) -> Option<String> {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sandbox_variables_normalize_all_prefix_directories() {
+        let root = Path::new("/work-yara-4.4.0");
+        let host_prefix = "/work-yara-4.4.0/packaging/links/yara-4.4.0-2/.self";
+        let mut host = BTreeMap::new();
+        host.insert("prefix".to_string(), host_prefix.to_string());
+        host.insert("developDir".to_string(), format!("{}/develop", host_prefix));
+        host.insert("libDir".to_string(), format!("{}/lib", host_prefix));
+        host.insert("workDir".to_string(), root.display().to_string());
+        host.insert(
+            "configureDirArgs".to_string(),
+            format!("--prefix={} --libdir={}/lib", host_prefix, host_prefix),
+        );
+
+        let variables = rewrite_sandbox_variables(root, "yara-4.4.0-2", &host);
+        let sandbox_prefix = "/packages/yara-4.4.0-2/.self";
+        assert_eq!(variables["prefix"], sandbox_prefix);
+        assert_eq!(
+            variables["developDir"],
+            format!("{}/develop", sandbox_prefix)
+        );
+        assert_eq!(variables["libDir"], format!("{}/lib", sandbox_prefix));
+        assert_eq!(variables["workDir"], "/");
+        assert!(variables["configureDirArgs"].contains(sandbox_prefix));
+        assert!(!variables["configureDirArgs"].contains("/packaging/links"));
+    }
 }
