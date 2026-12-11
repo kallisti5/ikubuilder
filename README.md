@@ -10,6 +10,8 @@ scripts and the on-disk package metadata is unchanged — while redesigning the
 internals and, most importantly, replacing the old "run once and loop in a shell
 script" buildmaster with a real long-running server.
 
+<img src="docs/iku-compatible.svg" height="32" alt="*iku Compatible">
+
 ## Highlights
 
 * **Static, dependency-free binaries.** All three programs build as
