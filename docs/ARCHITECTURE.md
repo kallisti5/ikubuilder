@@ -110,6 +110,13 @@ Sources are fetched from `http(s)`, `file://` or git, validated with SHA-256,
 unpacked with the system archive tools, and patched with `git apply`/`git am`
 (or `patch` when git mode is disabled).
 
+Patch state is idempotent. Local patches and the recipe `PATCH()` phase are
+tracked with `flag.patchset`/`flag.patch`, and a successful `PATCH()` is
+committed and tagged `PATCH_FUNCTION`. Reruns detect either the flag or the tag
+and reuse the existing tree. If `PATCH()` is re-run after a partial failure, the
+tree is reset to the local-patched commit first, so reversed-patch failures do
+not occur. `--force` discards the state and reapplies from a fresh unpack.
+
 ### Staged install
 
 HaikuPorter uses build packages and a packagefs chroot so that `$prefix` points

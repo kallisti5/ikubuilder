@@ -8,7 +8,7 @@ use std::process::Command;
 
 use crate::error::{Context, Error, Result};
 use crate::port::Port;
-use crate::recipe::SourceSpec;
+use crate::recipe::{Recipe, SourceSpec};
 use crate::util;
 
 /// Maximum size of a source download. Source archives can be very large
@@ -342,9 +342,13 @@ pub fn validate_checksum(port: &Port, layout: &SourceLayout, spec: &SourceSpec) 
 }
 
 /// Unpack a fetched source into its source directory.
-pub fn unpack(port: &Port, layout: &SourceLayout) -> Result<()> {
-    if port.check_flag("unpack", &layout.index) && layout.source_dir.exists() {
-        return Ok(());
+pub fn unpack(port: &Port, layout: &SourceLayout, force: bool) -> Result<bool> {
+    if !force && port.check_flag("unpack", &layout.index) && layout.source_dir.exists() {
+        return Ok(false);
+    }
+    if force {
+        port.unset_flag("unpack", &layout.index);
+        port.unset_flag("patchset", &layout.index);
     }
 
     util::remove_dir_if_exists(&layout.source_base_dir)?;
@@ -368,7 +372,7 @@ pub fn unpack(port: &Port, layout: &SourceLayout) -> Result<()> {
     }
 
     port.set_flag("unpack", &layout.index)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Copy a `#noarchive` source (an upstream patch file) into the source tree.
@@ -519,16 +523,30 @@ fn shell_path(path: &Path) -> String {
 }
 
 /// Apply the patches declared for a source.
-pub fn apply_patches(port: &Port, layout: &SourceLayout, use_git: bool) -> Result<()> {
+pub fn apply_patches(
+    port: &Port,
+    layout: &SourceLayout,
+    use_git: bool,
+    force: bool,
+) -> Result<bool> {
     if layout.patches.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    if port.check_flag("patchset", &layout.index) {
-        return Ok(());
+    if !force && port.check_flag("patchset", &layout.index) {
+        return Ok(false);
+    }
+    if force {
+        port.unset_flag("patchset", &layout.index);
     }
 
     if use_git {
+        let repo_existed = layout.source_dir.join(".git").exists();
         ensure_git_repository(port, &layout.source_dir)?;
+        if repo_existed {
+            // The tree may already contain a previous patch application.
+            // Reset to the pristine import before applying the patch set again.
+            reset_git_to(&layout.source_dir, "ORIGIN")?;
+        }
     }
 
     for patch in &layout.patches {
@@ -593,7 +611,7 @@ pub fn apply_patches(port: &Port, layout: &SourceLayout, use_git: bool) -> Resul
     }
 
     port.set_flag("patchset", &layout.index)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Initialise the implicit git repository used for reliable patch handling.
@@ -662,24 +680,99 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
 
 /// Reset a git-backed source tree to `ORIGIN`.
 pub fn reset_git(source_dir: &Path) -> Result<()> {
+    reset_git_to(source_dir, "ORIGIN")
+}
+
+/// Reset a git-backed source tree to an arbitrary revision/tag and remove
+/// untracked files.
+pub fn reset_git_to(source_dir: &Path, target: &str) -> Result<()> {
     let env = safe_git_environment();
     let mut reset = Command::new("git");
     reset
-        .arg("reset")
-        .arg("--hard")
-        .arg("ORIGIN")
+        .args(["reset", "--hard", target])
         .current_dir(source_dir)
         .envs(&env);
     util::run_capture(&mut reset)?;
     let mut clean = Command::new("git");
     clean
-        .arg("clean")
-        .arg("-f")
-        .arg("-d")
+        .args(["clean", "-f", "-d"])
         .current_dir(source_dir)
         .envs(&env);
     util::run_capture(&mut clean)?;
     Ok(())
+}
+
+/// Commit the changes made by a recipe's PATCH function and tag the result.
+pub fn commit_patch_phase(port: &Port, source_dir: &Path) -> Result<()> {
+    if !source_dir.join(".git").exists() {
+        return Ok(());
+    }
+    let env = git_environment(port);
+    let mut status = Command::new("git");
+    status
+        .args(["status", "--porcelain"])
+        .current_dir(source_dir)
+        .envs(&env);
+    let output = util::run_capture(&mut status)?;
+    if !output.stdout.trim().is_empty() {
+        let mut add = Command::new("git");
+        add.args(["add", "-A"]).current_dir(source_dir).envs(&env);
+        util::run_capture(&mut add)?;
+        let mut commit = Command::new("git");
+        commit
+            .args(["commit", "-q", "-m", "patch function"])
+            .current_dir(source_dir)
+            .envs(&env);
+        util::run_capture(&mut commit)?;
+    }
+    let mut tag = Command::new("git");
+    tag.args(["tag", "--no-sign", "-f", "PATCH_FUNCTION", "HEAD"])
+        .current_dir(source_dir)
+        .envs(&env);
+    util::run_capture(&mut tag)?;
+    Ok(())
+}
+
+/// Return true when the source tree is sitting exactly at the commit produced
+/// by a previously successful PATCH function.
+pub fn patch_phase_tagged(source_dir: &Path) -> bool {
+    if !source_dir.join(".git").exists() {
+        return false;
+    }
+    let env = safe_git_environment();
+    let head = git_output(source_dir, &["rev-parse", "--verify", "HEAD"], &env);
+    let tag = git_output(
+        source_dir,
+        &["rev-parse", "--verify", "PATCH_FUNCTION^{commit}"],
+        &env,
+    );
+    matches!((head, tag), (Some(head), Some(tag)) if head == tag)
+}
+
+fn git_output(dir: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .envs(env)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Check whether the main source of a recipe is already at a committed patch
+/// phase.
+pub fn recipe_sources_are_patched(port: &Port, recipe: &Recipe) -> bool {
+    let Some(spec) = recipe
+        .sources
+        .iter()
+        .find(|spec| spec.index == "1")
+        .or_else(|| recipe.sources.first())
+    else {
+        return false;
+    };
+    let layout = SourceLayout::for_port(port, spec);
+    patch_phase_tagged(&layout.source_dir)
 }
 
 /// Remove fetched sources for a port.
@@ -722,5 +815,44 @@ mod tests {
         assert_eq!(detect_archive(&zip), ArchiveKind::Zip);
         let (_dir2, seven) = magic_file("archive2", b"7z\xbc\xaf\x27\x1crest");
         assert_eq!(detect_archive(&seven), ArchiveKind::SevenZip);
+    }
+
+    #[test]
+    fn detects_patch_function_tag_at_head() {
+        if !util::command_available("git") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        fs::write(path.join("file"), b"x").expect("write file");
+
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "import"]);
+        assert!(!patch_phase_tagged(path));
+
+        git(&["tag", "PATCH_FUNCTION"]);
+        assert!(patch_phase_tagged(path));
+
+        fs::write(path.join("file2"), b"y").expect("write second file");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "next"]);
+        assert!(!patch_phase_tagged(path));
     }
 }

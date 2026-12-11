@@ -177,7 +177,52 @@ where
     let staging = Staging::create(port)?;
     let variables = staging.shell_variables(port);
 
-    let layouts = prepare_sources(port, &recipe, options, &mut log)?;
+    let main_layout = recipe
+        .sources
+        .iter()
+        .find(|spec| spec.index == "1")
+        .or_else(|| recipe.sources.first())
+        .map(|spec| SourceLayout::for_port(port, spec));
+    let source_available = main_layout
+        .as_ref()
+        .map(|layout| layout.source_dir.is_dir())
+        .unwrap_or(true);
+
+    let mut patch_applied = options.patch && !options.force && port.check_flag("patch", "1");
+    let detected_patched = options.patch
+        && !options.force
+        && !options.no_git_repo
+        && source_available
+        && source::recipe_sources_are_patched(port, &recipe);
+
+    if patch_applied && !source_available {
+        log("stale patch flags detected (source tree is missing); resetting them");
+        for spec in &recipe.sources {
+            port.unset_flag("patchset", &spec.index);
+        }
+        port.unset_flag("patch", "1");
+        patch_applied = false;
+    }
+
+    let already_patched = patch_applied || detected_patched;
+    if already_patched {
+        log("detected previously applied patches; reusing the existing source tree");
+        for spec in &recipe.sources {
+            port.set_flag("unpack", &spec.index)?;
+            port.set_flag("patchset", &spec.index)?;
+        }
+        port.set_flag("patch", "1")?;
+    }
+
+    let layouts = if already_patched {
+        recipe
+            .sources
+            .iter()
+            .map(|spec| SourceLayout::for_port(port, spec))
+            .collect()
+    } else {
+        prepare_sources(port, &recipe, options, &mut log)?
+    };
     if layouts.is_empty() {
         log("no source archives (meta port or package-based source)");
     }
@@ -197,7 +242,27 @@ where
     }
 
     if options.patch {
-        if recipe.has_phase(Phase::Patch) {
+        if already_patched || port.check_flag("patch", "1") {
+            log("detected previously applied PATCH function; skipping patch phase");
+            for spec in &recipe.sources {
+                port.set_flag("patchset", &spec.index)?;
+            }
+            port.set_flag("patch", "1")?;
+        } else if recipe.has_phase(Phase::Patch) {
+            // If local patches are already applied, discard any partial PATCH
+            // changes and restart from the local-patched commit.
+            if !options.no_git_repo {
+                if let Some(layout) = main_layout.as_ref() {
+                    if port.check_flag("patchset", "1") && layout.source_dir.join(".git").exists() {
+                        log("resetting source tree to local-patched state before re-running PATCH");
+                        source::reset_git_to(&layout.source_dir, "HEAD")?;
+                        port.unset_flag("build", "1");
+                    } else if !layout.source_dir.join(".git").exists() {
+                        source::ensure_git_repository(port, &layout.source_dir)?;
+                    }
+                }
+            }
+
             run_phase(
                 port,
                 Phase::Patch,
@@ -206,9 +271,17 @@ where
                 options,
                 &mut log,
             )?;
+
+            if !options.no_git_repo {
+                for layout in &layouts {
+                    source::commit_patch_phase(port, &layout.source_dir)?;
+                }
+            }
             port.set_flag("patch", "1")?;
+            port.unset_flag("build", "1");
         } else {
             log("no PATCH function; skipping patch phase");
+            port.set_flag("patch", "1")?;
         }
     } else {
         log("patching disabled");
@@ -340,16 +413,31 @@ where
         source::validate_checksum(port, &layout, spec)?;
         log(&format!("checksum ready for source {}", layout.index));
 
-        log(&format!("unpacking source {}", layout.index));
-        source::unpack(port, &layout)?;
+        let unpacked = source::unpack(port, &layout, options.force)?;
+        if unpacked {
+            log(&format!("unpacked source {}", layout.index));
+            // A fresh unpack invalidates any previous build output.
+            port.unset_flag("build", "1");
+        } else {
+            log(&format!("source {} is already unpacked", layout.index));
+        }
 
         if options.patch && !layout.patches.is_empty() {
-            log(&format!(
-                "applying {} patch file(s) to source {}",
-                layout.patches.len(),
-                layout.index
-            ));
-            source::apply_patches(port, &layout, !options.no_git_repo)?;
+            let applied =
+                source::apply_patches(port, &layout, !options.no_git_repo, options.force)?;
+            if applied {
+                log(&format!(
+                    "applied {} patch file(s) to source {}",
+                    layout.patches.len(),
+                    layout.index
+                ));
+                port.unset_flag("build", "1");
+            } else {
+                log(&format!(
+                    "patch set for source {} is already applied; skipping",
+                    layout.index
+                ));
+            }
         } else if !options.patch {
             log(&format!("skipping patches for source {}", layout.index));
         }
