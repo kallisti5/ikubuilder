@@ -183,6 +183,73 @@ fn remove_empty_settings_dirs(port: &Port, staging: &Staging) -> Result<()> {
     Ok(())
 }
 
+/// Remove the top-level directories HaikuPorter cleans up after `packageEntries`
+/// has moved their contents into sub-packages.
+fn remove_empty_top_level_dirs(install_dir: &Path) {
+    for name in [
+        "add-ons",
+        "apps",
+        "bin",
+        "data",
+        "develop",
+        "documentation",
+        "lib",
+        "preferences",
+    ] {
+        let path = install_dir.join(name);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let empty = fs::read_dir(&path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if empty {
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
+/// mimeset creates `data/mime_db` even when there is nothing to record.
+/// HaikuPorter removes that empty tree, and gives generated MIME entries a
+/// fixed timestamp so packages are reproducible.
+fn finalize_mime_db(install_dir: &Path) -> Result<()> {
+    let mime_db = install_dir.join("data").join("mime_db");
+    if !mime_db.is_dir() {
+        return Ok(());
+    }
+
+    let mut entries =
+        fs::read_dir(&mime_db).with_context(|| format!("reading {}", mime_db.display()))?;
+    if entries.next().is_none() {
+        fs::remove_dir(&mime_db).with_context(|| format!("removing {}", mime_db.display()))?;
+        let data = install_dir.join("data");
+        if fs::read_dir(&data)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false)
+        {
+            fs::remove_dir(&data).with_context(|| format!("removing {}", data.display()))?;
+        }
+        return Ok(());
+    }
+
+    // 2001-08-18 00:00:00 UTC, matching HaikuPorter's fixed timestamp.
+    let timestamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(998_092_800);
+    let times = fs::FileTimes::new()
+        .set_accessed(timestamp)
+        .set_modified(timestamp);
+    for entry in fs::read_dir(&mime_db).with_context(|| format!("reading {}", mime_db.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", mime_db.display()))?;
+        let path = entry.path();
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_times(times);
+        }
+    }
+    Ok(())
+}
+
 /// Build a port end-to-end.
 pub fn build_port<F>(
     port: &mut Port,
@@ -593,17 +660,7 @@ where
         shell::variable_setters(&vars),
         crate::scriptlets::RECIPE_ACTION
     );
-    let mut extra_env = BTreeMap::new();
-    // Haiku keeps socket functions in libnetwork, but autotools' function
-    // probes do not link it automatically (for example bash's getpeername
-    // check). Native primary-architecture builds get it as a default; recipes
-    // can still override LIBS in their own BUILD function.
-    if port.platform.is_haiku()
-        && !port.config.is_cross_build_repository
-        && port.secondary_architecture.is_none()
-    {
-        extra_env.insert("LIBS".to_string(), "-lnetwork".to_string());
-    }
+    let extra_env = BTreeMap::new();
     let env = shell::shell_env(&extra_env);
 
     let inner_cwd = if let Some(sandbox) = sandbox {
@@ -667,6 +724,7 @@ where
     util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
 
     policy.check_package_directory(&port.name, package, install_dir)?;
+    remove_empty_top_level_dirs(install_dir);
 
     if let Some(mimeset) = port.config.mimeset_command() {
         log("mimesetting packaged files");
@@ -686,7 +744,8 @@ where
             )
             .arg(".")
             .current_dir(install_dir);
-        let _ = util::run_capture(&mut command);
+        util::run_capture(&mut command).context("running mimeset")?;
+        finalize_mime_db(install_dir)?;
     }
 
     let output = port.hpkg_dir.join(package.hpkg_name());
@@ -866,5 +925,45 @@ mod tests {
     fn paths_outside_the_sandbox_are_rejected() {
         let root = Path::new("/work-port-1.0");
         assert!(inner_sandbox_path(Path::new("/somewhere/else"), root).is_err());
+    }
+
+    #[test]
+    fn empty_top_level_directories_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path();
+        fs::create_dir_all(install.join("bin")).unwrap();
+        fs::write(install.join("bin/tool"), b"x").unwrap();
+        fs::create_dir_all(install.join("develop")).unwrap();
+        fs::create_dir_all(install.join("lib")).unwrap();
+
+        remove_empty_top_level_dirs(install);
+
+        assert!(install.join("bin").is_dir());
+        assert!(!install.join("lib").exists());
+        assert!(!install.join("develop").exists());
+    }
+
+    #[test]
+    fn empty_mime_database_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path();
+        fs::create_dir_all(install.join("data/mime_db")).unwrap();
+
+        finalize_mime_db(install).unwrap();
+
+        assert!(!install.join("data/mime_db").exists());
+        assert!(!install.join("data").exists());
+    }
+
+    #[test]
+    fn non_empty_mime_database_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path();
+        fs::create_dir_all(install.join("data/mime_db")).unwrap();
+        fs::write(install.join("data/mime_db/x-supertype"), b"mime").unwrap();
+
+        finalize_mime_db(install).unwrap();
+
+        assert!(install.join("data/mime_db/x-supertype").is_file());
     }
 }

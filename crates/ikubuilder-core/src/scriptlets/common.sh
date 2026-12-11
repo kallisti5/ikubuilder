@@ -246,6 +246,11 @@ fixDevelopLibDirReferences()
 	# Usage: fixDevelopLibDirReferences <file> ...
 	for file in $*; do
 		sed -i "s,$libDir,$developLibDir,g" $file
+		# Artifacts from an earlier build (or a build before the sandbox
+		# prefix rewrite) may still reference the staging links directory.
+		if [ -n "$ikubuilderStagePrefix" ]; then
+			sed -i "s,$ikubuilderStagePrefix/lib,$developLibDir,g" $file
+		fi
 	done
 }
 
@@ -352,6 +357,10 @@ fixPkgconfig()
 				-e 's,^includedir=\(.*\),includedir=${prefix}/'${relativeIncludeDir}',' \
 				$file > $targetPkgconfigDir/$name
 		fi
+		if [ -n "$ikubuilderStagePrefix" ]; then
+			sed -i "s,$ikubuilderStagePrefix,$prefix,g" \
+				$targetPkgconfigDir/$name
+		fi
 	done
 
 	rm -r $sourcePkgconfigDir
@@ -377,6 +386,10 @@ fixCMake()
 
 		sed -e "s,${libDir},${developLibDir}," \
 			$path > $targetCMakeDir/$name
+		if [ -n "$ikubuilderStagePrefix" ]; then
+			sed -i "s,$ikubuilderStagePrefix,$prefix,g" \
+				$targetCMakeDir/$name
+		fi
 	done
 
 	rm -r $sourceCMakeDir

@@ -321,6 +321,15 @@ fn rewrite_sandbox_variables(
     );
     variables.insert("prefix".to_string(), new_prefix.clone());
     variables.insert("sysconfDir".to_string(), format!("{}/settings", new_prefix));
+    if !old_prefix_inner.is_empty() {
+        // Files generated before the prefix rewrite (or by an earlier build in
+        // the same work directory) can still contain the staging path. Helpers
+        // such as fixDevelopLibDirReferences use this to rewrite them.
+        variables.insert(
+            "ikubuilderStagePrefix".to_string(),
+            old_prefix_inner.clone(),
+        );
+    }
     variables
 }
 
@@ -359,5 +368,9 @@ mod tests {
         assert_eq!(variables["workDir"], "/");
         assert!(variables["configureDirArgs"].contains(sandbox_prefix));
         assert!(!variables["configureDirArgs"].contains("/packaging/links"));
+        assert_eq!(
+            variables["ikubuilderStagePrefix"],
+            "/packaging/links/yara-4.4.0-2/.self"
+        );
     }
 }
