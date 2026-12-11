@@ -78,6 +78,22 @@ impl Staging {
 
         let base_prefix = port_links.join(".self");
 
+        // Packagefs link names are lower-case and include both the package's
+        // own provides and the entries it requires. Recipes use these links
+        // during BUILD/INSTALL (for example LLVM locates python3.14 through
+        // `$packageLinksDir/<subpackage>/cmd~python3.14`).
+        let mut providers: BTreeMap<String, String> = BTreeMap::new();
+        for package in &port.packages {
+            if package.is_source() {
+                continue;
+            }
+            for provide in &package.keys.provides {
+                if let Some(name) = provide.split_whitespace().next() {
+                    providers.insert(package_fs_link_name(name), package.revisioned_name());
+                }
+            }
+        }
+
         for package in &port.packages {
             if package.is_source() {
                 continue;
@@ -106,22 +122,45 @@ impl Staging {
             .with_context(|| format!("symlinking {}", self_link.display()))?;
 
             // packagefs normally builds `lib~...`, `cmd~...` links from the
-            // package's provides. Mirror those for the staged package so recipe
-            // helpers such as fixLibtoolArchives see the expected layout.
+            // package's provides and requires. Mirror those for the staged
+            // package so recipe helpers such as fixLibtoolArchives and the
+            // Python install path see the expected layout.
             for provide in &package.keys.provides {
                 let Some(name) = provide.split_whitespace().next() else {
                     continue;
                 };
-                let Some((kind, rest)) = name.split_once(':') else {
-                    continue;
-                };
-                if rest.contains('/') {
+                if name.contains('/') {
                     continue;
                 }
-                let link = package_link.join(format!("{}~{}", kind, rest));
+                let link = package_link.join(package_fs_link_name(name));
                 let _ = fs::remove_file(&link);
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(".self", &link)
+                    .with_context(|| format!("symlinking {}", link.display()))?;
+            }
+            for requirement in &package.keys.requires {
+                let Some(name) = requirement.split_whitespace().next() else {
+                    continue;
+                };
+                if name.contains('/') {
+                    continue;
+                }
+                let link_name = package_fs_link_name(name);
+                let target = providers.get(&link_name).map_or_else(
+                    // System packages all install into /boot/system.
+                    || PathBuf::from("/boot/system"),
+                    |provider| {
+                        if provider == &package.revisioned_name() {
+                            PathBuf::from(".self")
+                        } else {
+                            Path::new("..").join(provider).join(".self")
+                        }
+                    },
+                );
+                let link = package_link.join(link_name);
+                let _ = fs::remove_file(&link);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &link)
                     .with_context(|| format!("symlinking {}", link.display()))?;
             }
         }
@@ -163,6 +202,10 @@ impl Staging {
         }
         vars
     }
+}
+
+fn package_fs_link_name(name: &str) -> String {
+    name.replace(':', "~").to_ascii_lowercase()
 }
 
 fn remove_empty_settings_dirs(port: &Port, staging: &Staging) -> Result<()> {
@@ -925,6 +968,13 @@ mod tests {
     fn paths_outside_the_sandbox_are_rejected() {
         let root = Path::new("/work-port-1.0");
         assert!(inner_sandbox_path(Path::new("/somewhere/else"), root).is_err());
+    }
+
+    #[test]
+    fn package_fs_links_are_lowercase_and_use_tildes() {
+        assert_eq!(package_fs_link_name("cmd:llvm_config"), "cmd~llvm_config");
+        assert_eq!(package_fs_link_name("lib:libLLVM"), "lib~libllvm");
+        assert_eq!(package_fs_link_name("haiku"), "haiku");
     }
 
     #[test]
