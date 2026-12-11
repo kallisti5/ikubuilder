@@ -506,7 +506,11 @@ enum VisitState {
 
 fn requirements_for(port: &Port, is_root: bool) -> Vec<String> {
     let mut requirements = Vec::new();
-    let triple_name = port.effective_target_architecture.triple_as_name();
+    let triple_name = if port.config.is_cross_build_repository && !port.name.contains("_cross_") {
+        port.effective_target_architecture.triple_as_name()
+    } else {
+        None
+    };
     for package in &port.packages {
         if package.is_source() {
             continue;

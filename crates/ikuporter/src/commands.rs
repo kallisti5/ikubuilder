@@ -22,6 +22,12 @@ use crate::{
 
 const HAIKUPORTS_URL: &str = "https://github.com/haikuports/haikuports";
 
+/// Print a planner progress message and flush so it appears immediately.
+fn progress(message: &str) {
+    println!("  {}", message);
+    let _ = std::io::stdout().flush();
+}
+
 struct Context {
     config: Config,
     repository: Repository,
@@ -100,9 +106,13 @@ pub fn build(
         );
         targets
     } else {
+        println!(
+            "resolving build dependencies for {} port(s)...",
+            targets.len()
+        );
         let plan = context
             .repository
-            .build_plan(&targets)
+            .build_plan_with_progress(&targets, progress)
             .context("computing build plan")?;
         println!("build plan ({} port(s)):", plan.len());
         for (index, item) in plan.iter().enumerate() {
@@ -262,7 +272,10 @@ pub fn deps(
 ) -> Result<()> {
     let context = Context::load(config, ports_tree, jobs, true, false, None)?;
     let targets = vec![resolve_target(&context.repository, &args.port)?];
-    let plan = context.repository.build_plan(&targets)?;
+    println!("resolving build dependencies for {}...", args.port);
+    let plan = context
+        .repository
+        .build_plan_with_progress(&targets, progress)?;
     println!("build plan ({} ports):", plan.len());
     for (index, item) in plan.iter().enumerate() {
         println!("{}. {}", index + 1, item.port_id);
@@ -300,7 +313,9 @@ pub fn lint(
             Err(error) => bail!("{}: {}", id, error),
         }
     } else {
-        let failures = context.repository.lint();
+        let failures = context
+            .repository
+            .lint_with_progress(&mut |message| progress(message));
         for (id, error) in &failures {
             eprintln!("{}: {}", id, error);
         }

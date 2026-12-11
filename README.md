@@ -202,8 +202,11 @@ Implemented today:
 * persistent recipe cache and ports-tree scanning/search
 * dependency planning across recipes, `.DependencyInfo` files and `.hpkg`
   metadata
-* source fetching (`http(s)`, `file://`, git), SHA-256 validation, unpacking and
-  patching
+* live stage/command output and dependency-planning progress
+* source fetching (`http(s)`, `file://`, git), streaming downloads, SHA-256
+  validation, magic-byte archive detection, `#noarchive` sources and patching
+* native Haiku compatibility defaults (`-lnetwork`, `-fcommon`, staged settings
+  directories, main-source action directory)
 * the build pipeline with a staged install, `package create`, and sidecar
   dependency info
 * the buildmaster server, scheduler, lease handling, HTTP API, dashboard and

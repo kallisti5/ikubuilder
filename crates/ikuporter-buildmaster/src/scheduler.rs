@@ -64,6 +64,14 @@ pub fn changed_files(tree: &Path, from: &str) -> ikuporter_core::Result<Vec<Stri
         .collect())
 }
 
+fn active_port_names(repository: &Repository) -> ikuporter_core::Result<Vec<String>> {
+    Ok(repository
+        .active_ports_with_progress(&mut |message| tracing::info!("{}", message))?
+        .into_iter()
+        .map(|port| port.name)
+        .collect())
+}
+
 /// Determine the list of target ports for an enqueue request.
 pub fn compute_targets(
     repository: &Repository,
@@ -73,11 +81,7 @@ pub fn compute_targets(
     let tree = &repository.config.tree_path;
     match request.mode {
         EnqueueMode::Ports => Ok(request.ports.clone()),
-        EnqueueMode::Everything => Ok(repository
-            .active_ports()?
-            .into_iter()
-            .map(|port| port.name)
-            .collect()),
+        EnqueueMode::Everything => active_port_names(repository),
         EnqueueMode::Repository => Ok(Vec::new()),
         EnqueueMode::Changed => {
             let from = request
@@ -86,11 +90,7 @@ pub fn compute_targets(
                 .or_else(|| processed_revision.map(ToString::to_string));
             let Some(from) = from else {
                 // No baseline: behave like "everything".
-                return Ok(repository
-                    .active_ports()?
-                    .into_iter()
-                    .map(|port| port.name)
-                    .collect());
+                return active_port_names(repository);
             };
             let files = changed_files(tree, &from)?;
             let paths: Vec<_> = files.into_iter().map(|file| tree.join(file)).collect();

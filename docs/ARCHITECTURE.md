@@ -125,6 +125,22 @@ This keeps the pipeline usable without build packages and gives a natural place
 to insert a sandbox provider later. That provider will run the same stages in a
 chroot/packagefs and only change how the environment is prepared and entered.
 
+Native Haiku builds also apply a few compatibility defaults that modern
+toolchains require:
+
+* recipe actions run in the main source directory (index `1`), not in an
+  indexed patch source;
+* each package gets a pre-created `settings` directory, and empty ones are
+  removed before packaging;
+* `LIBS=-lnetwork` is exported for primary-architecture builds so autotools
+  checks such as `getpeername` succeed (Haiku keeps socket functions in
+  `libnetwork`);
+* `CFLAGS`/`CXXFLAGS` default to `-O2 -fcommon` (`-g` when debug-info packages
+  are defined) because GCC 10+ switched to `-fno-common`, which old build
+  systems such as bash's termcap/readline do not tolerate;
+* source archives are detected by magic bytes, and `#noarchive` sources are
+  copied instead of unpacked.
+
 Work directories include the port name (`work-<name>-<version>`), not just the
 version, so two ports with the same version cannot share build flags.
 

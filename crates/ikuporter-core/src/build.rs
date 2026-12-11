@@ -74,6 +74,10 @@ impl Staging {
             let install_dir = root.join(package.revisioned_name());
             fs::create_dir_all(&install_dir)
                 .with_context(|| format!("creating {}", install_dir.display()))?;
+            // HaikuPorter pre-creates the settings directory so INSTALL can
+            // write there even when it would otherwise be empty.
+            fs::create_dir_all(install_dir.join("settings"))
+                .with_context(|| format!("creating {}", install_dir.join("settings").display()))?;
 
             let package_link = links.join(package.revisioned_name());
             fs::create_dir_all(&package_link)
@@ -129,6 +133,24 @@ impl Staging {
     }
 }
 
+fn remove_empty_settings_dirs(port: &Port, staging: &Staging) -> Result<()> {
+    for package in &port.packages {
+        if package.is_source() {
+            continue;
+        }
+        let settings = staging.install_dir(port, package).join("settings");
+        if settings.is_dir() {
+            let empty = std::fs::read_dir(&settings)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&settings);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build a port end-to-end.
 pub fn build_port<F>(
     port: &mut Port,
@@ -161,8 +183,12 @@ where
     }
     populate_additional_files(port, &mut log)?;
 
+    // Recipe actions run in the main source directory (index "1"). Additional
+    // sources (for example upstream patch files) have their own directories.
     let action_dir = layouts
-        .first()
+        .iter()
+        .find(|layout| layout.index == "1")
+        .or_else(|| layouts.first())
         .map(|layout| layout.source_dir.clone())
         .unwrap_or_else(|| port.work_dir.clone());
     if !action_dir.exists() {
@@ -242,6 +268,10 @@ where
         } else {
             log("no TEST function; skipping test phase");
         }
+    }
+
+    if options.package {
+        remove_empty_settings_dirs(port, &staging)?;
     }
 
     let mut outputs = Vec::new();
@@ -365,13 +395,30 @@ where
     if options.quiet {
         vars.insert("quiet".into(), "1".into());
     }
+    if port.platform.is_haiku()
+        && !port.config.is_cross_build_repository
+        && port.secondary_architecture.is_none()
+    {
+        vars.insert("ikuporterApplyCommonFlags".into(), "1".into());
+    }
 
     let script = format!(
         "{}{}",
         shell::variable_setters(&vars),
         crate::scriptlets::RECIPE_ACTION
     );
-    let env = shell::shell_env(&BTreeMap::new());
+    let mut extra_env = BTreeMap::new();
+    // Haiku keeps socket functions in libnetwork, but autotools' function
+    // probes do not link it automatically (for example bash's getpeername
+    // check). Native primary-architecture builds get it as a default; recipes
+    // can still override LIBS in their own BUILD function.
+    if port.platform.is_haiku()
+        && !port.config.is_cross_build_repository
+        && port.secondary_architecture.is_none()
+    {
+        extra_env.insert("LIBS".to_string(), "-lnetwork".to_string());
+    }
+    let env = shell::shell_env(&extra_env);
 
     log(&format!("==> {} phase in {}", phase, cwd.display()));
     let started = std::time::Instant::now();

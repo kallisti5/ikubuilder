@@ -42,6 +42,11 @@ pub fn variable_setters(variables: &BTreeMap<String, String>) -> String {
 /// Build the environment for a shell invocation.
 pub fn shell_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut env = filtered_env();
+    // Source archives extract with their original ownership. Make Git accept
+    // the disposable build tree when a recipe invokes it.
+    env.push(("GIT_CONFIG_COUNT".to_string(), "1".to_string()));
+    env.push(("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string()));
+    env.push(("GIT_CONFIG_VALUE_0".to_string(), "*".to_string()));
     for (key, value) in extra {
         env.push((key.clone(), value.clone()));
     }

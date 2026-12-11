@@ -305,14 +305,34 @@ impl Repository {
 
     /// Load the active version of every port.
     pub fn active_ports(&self) -> Result<Vec<Port>> {
+        self.active_ports_with_progress(&mut |_| {})
+    }
+
+    /// Load the active version of every port, reporting progress while the
+    /// (potentially large) ports tree is scanned.
+    pub fn active_ports_with_progress<F>(&self, progress: &mut F) -> Result<Vec<Port>>
+    where
+        F: FnMut(&str),
+    {
+        let total = self.versions.len();
         let mut ports = Vec::new();
-        for name in self.versions.keys() {
+        for (index, name) in self.versions.keys().enumerate() {
+            if index % 100 == 0 || index + 1 == total {
+                progress(&format!(
+                    "scanning ports: {}/{} ({})",
+                    index + 1,
+                    total,
+                    name
+                ));
+            }
             if let Some(version) = self.active_version(name) {
-                if let Ok(port) = self.load_port(name, &version, None) {
-                    ports.push(port);
+                match self.load_port(name, &version, None) {
+                    Ok(port) => ports.push(port),
+                    Err(error) => progress(&format!("skipping {}: {}", name, error)),
                 }
             }
         }
+        progress(&format!("loaded {} active ports", ports.len()));
         Ok(ports)
     }
 
@@ -454,12 +474,23 @@ impl Repository {
 
     /// Extra records from `.DependencyInfo` files and existing packages.
     pub fn present_records(&self) -> Vec<PackageRecord> {
+        self.present_records_with_progress(&mut |_| {})
+    }
+
+    fn present_records_with_progress<F>(&self, progress: &mut F) -> Vec<PackageRecord>
+    where
+        F: FnMut(&str),
+    {
         if let Some(cached) = self
             .present_cache
             .lock()
             .expect("present cache poisoned")
             .as_ref()
         {
+            progress(&format!(
+                "using {} cached installed-package record(s)",
+                cached.len()
+            ));
             return cached.clone();
         }
 
@@ -475,6 +506,10 @@ impl Repository {
 
         let mut by_name: BTreeMap<String, PackageRecord> = BTreeMap::new();
         for directory in &directories {
+            progress(&format!(
+                "reading dependency info from {}",
+                directory.display()
+            ));
             for record in present_records(directory) {
                 by_name.entry(record.versioned_name()).or_insert(record);
             }
@@ -483,6 +518,7 @@ impl Repository {
         // Existing packages may not have a `.DependencyInfo` sidecar (for
         // example system packages). Ask the package tool for their metadata.
         if let Some(package_command) = self.config.package_command() {
+            let mut inspected = 0usize;
             for directory in &directories {
                 let Ok(entries) = std::fs::read_dir(directory) else {
                     continue;
@@ -492,43 +528,102 @@ impl Repository {
                     if path.extension().and_then(|e| e.to_str()) != Some("hpkg") {
                         continue;
                     }
+                    inspected += 1;
+                    if inspected % 100 == 0 {
+                        progress(&format!("  inspected {} installed package(s)", inspected));
+                    }
                     if let Some(record) = read_hpkg_record(&path, &package_command) {
                         by_name.entry(record.versioned_name()).or_insert(record);
                     }
                 }
             }
+            progress(&format!("inspected {} installed package(s)", inspected));
+        } else {
+            progress("package tool not found; using .DependencyInfo files only");
         }
 
         let records: Vec<PackageRecord> = by_name.into_values().collect();
+        progress(&format!(
+            "loaded {} installed-package record(s)",
+            records.len()
+        ));
         *self.present_cache.lock().expect("present cache poisoned") = Some(records.clone());
         records
     }
 
     /// Compute an ordered build plan for the given targets.
     pub fn build_plan(&self, targets: &[String]) -> Result<Vec<BuildPlanItem>> {
-        let ports = self.active_ports()?;
+        self.build_plan_with_progress(targets, |_| {})
+    }
+
+    /// Compute an ordered build plan, reporting progress while ports and
+    /// installed package metadata are scanned.
+    pub fn build_plan_with_progress<F>(
+        &self,
+        targets: &[String],
+        mut progress: F,
+    ) -> Result<Vec<BuildPlanItem>>
+    where
+        F: FnMut(&str),
+    {
+        progress(&format!(
+            "scanning ports tree for {} target(s)",
+            targets.len()
+        ));
+        let ports = self.active_ports_with_progress(&mut progress)?;
+        progress("reading available packages...");
         let mut available = self.available_packages();
         let mut implicit = self.platform.implicit_provides(true);
         implicit.extend(self.platform.implicit_provides(false));
 
-        let extra = self.present_records();
+        progress("reading installed package metadata...");
+        let extra = self.present_records_with_progress(&mut progress);
         for record in &extra {
             available.insert(record.versioned_name());
         }
 
+        progress(&format!(
+            "resolving {} target(s) against {} ports...",
+            targets.len(),
+            ports.len()
+        ));
         let graph = BuildGraph::new(&ports, extra, available, implicit);
-        graph.resolve(targets)
+        let plan = graph.resolve(targets)?;
+        progress(&format!("resolved build order: {} port(s)", plan.len()));
+        Ok(plan)
     }
 
     /// Check every recipe in the tree, returning `(port id, error)` pairs.
     pub fn lint(&self) -> Vec<(String, String)> {
+        self.lint_with_progress(&mut |_| {})
+    }
+
+    /// Check every recipe, reporting progress.
+    pub fn lint_with_progress<F>(&self, progress: &mut F) -> Vec<(String, String)>
+    where
+        F: FnMut(&str),
+    {
+        let total = self.entries.len();
         let mut failures = Vec::new();
-        for (id, entry) in &self.entries {
+        for (index, (id, entry)) in self.entries.iter().enumerate() {
+            if index % 100 == 0 || index + 1 == total {
+                progress(&format!(
+                    "checking recipes: {}/{} ({})",
+                    index + 1,
+                    total,
+                    id
+                ));
+            }
             match self.load_port(&entry.name, &entry.version, None) {
                 Ok(_) => {}
                 Err(error) => failures.push((id.clone(), error.to_string())),
             }
         }
+        progress(&format!(
+            "checked {} recipe(s); {} failure(s)",
+            total,
+            failures.len()
+        ));
         failures
     }
 }

@@ -284,6 +284,12 @@ impl Port {
                 &self.host_architecture,
             );
 
+            let scriptlet_prefix =
+                if self.config.is_cross_build_repository && !self.name.contains("_cross_") {
+                    self.effective_target_architecture.triple_as_name()
+                } else {
+                    None
+                };
             let package = Package {
                 port_name: self.name.clone(),
                 base_name: self.base_name.clone(),
@@ -297,6 +303,7 @@ impl Port {
                     .unwrap_or_else(|| self.host_architecture.clone()),
                 keys: keys.clone(),
                 is_rigged_source_package: false,
+                scriptlet_prefix: scriptlet_prefix.clone(),
             };
 
             let buildable = architecture.is_some()

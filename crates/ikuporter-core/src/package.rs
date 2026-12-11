@@ -67,6 +67,10 @@ pub struct Package {
     pub architecture: Arch,
     pub keys: PackageKeys,
     pub is_rigged_source_package: bool,
+    /// Prefix used for scriptlet prerequirements (`cmd:<prefix>objcopy`).
+    /// This is only set for cross-build repositories and never for the
+    /// cross-tools packages themselves.
+    pub scriptlet_prefix: Option<String>,
 }
 
 impl Package {
@@ -245,7 +249,7 @@ impl Package {
         requires.extend(clean_requires(&self.keys.build_requires));
         requires.extend(clean_requires(&self.keys.build_prerequires));
         requires.extend(scriptlets::scriptlet_prerequirements(
-            self.architecture.triple_as_name().as_deref(),
+            self.scriptlet_prefix.as_deref(),
         ));
         requires.dedup();
         write_list(&mut out, "requires", &requires);
@@ -275,6 +279,7 @@ impl Package {
             architecture,
             keys,
             is_rigged_source_package: rigged,
+            scriptlet_prefix: None,
         }
     }
 }

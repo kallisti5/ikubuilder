@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,6 +10,10 @@ use crate::error::{Context, Error, Result};
 use crate::port::Port;
 use crate::recipe::SourceSpec;
 use crate::util;
+
+/// Maximum size of a source download. Source archives can be very large
+/// (LLVM, Mesa, ...), so this is deliberately generous.
+const MAX_DOWNLOAD_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 
 /// The concrete on-disk layout for one source of a port.
 #[derive(Debug, Clone)]
@@ -20,6 +25,9 @@ pub struct SourceLayout {
     pub source_sub_dir: Option<String>,
     pub source_export_subdir: Option<String>,
     pub patches: Vec<PathBuf>,
+    /// `#noarchive` sources are copied into the source directory instead of
+    /// being unpacked (used by recipes for upstream patch files).
+    pub no_archive: bool,
 }
 
 impl SourceLayout {
@@ -56,6 +64,11 @@ impl SourceLayout {
             .map(|patch| port.patches_dir.join(patch))
             .collect();
 
+        let no_archive = spec
+            .uris
+            .iter()
+            .any(|uri| uri.to_ascii_lowercase().ends_with("#noarchive"));
+
         SourceLayout {
             index: spec.index.clone(),
             fetch_target,
@@ -64,6 +77,7 @@ impl SourceLayout {
             source_sub_dir,
             source_export_subdir,
             patches,
+            no_archive,
         }
     }
 
@@ -150,7 +164,11 @@ pub fn fetch(port: &Port, layout: &SourceLayout, spec: &SourceSpec) -> Result<()
 }
 
 fn fetch_one(port: &Port, layout: &SourceLayout, uri: &str) -> Result<()> {
-    if let Some(rest) = uri.strip_prefix("pkg:") {
+    // Fragments carry ikuporter metadata (for example `#noarchive`) and are
+    // not part of the URL/path that is fetched.
+    let fetch_uri = uri.split('#').next().unwrap_or(uri);
+
+    if let Some(rest) = fetch_uri.strip_prefix("pkg:") {
         // Source packages are already on disk in the package repository; the
         // build pipeline treats them specially. There is nothing to fetch.
         return Err(Error::msg(format!(
@@ -159,7 +177,7 @@ fn fetch_one(port: &Port, layout: &SourceLayout, uri: &str) -> Result<()> {
         )));
     }
 
-    if let Some(path) = uri.strip_prefix("file://") {
+    if let Some(path) = fetch_uri.strip_prefix("file://") {
         let source = Path::new(path);
         copy_file_or_dir(source, &layout.fetch_target)?;
         return Ok(());
@@ -169,21 +187,26 @@ fn fetch_one(port: &Port, layout: &SourceLayout, uri: &str) -> Result<()> {
         return fetch_git(port, layout, uri);
     }
 
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        let response = ureq::get(uri)
+    if fetch_uri.starts_with("http://") || fetch_uri.starts_with("https://") {
+        let response = ureq::get(fetch_uri)
             .call()
-            .map_err(|error| Error::Http(format!("{}: {}", uri, error)))?;
-        let bytes = response
-            .into_body()
-            .read_to_vec()
-            .map_err(|error| Error::Http(format!("reading {}: {}", uri, error)))?;
-        util::write_atomic(&layout.fetch_target, &bytes)
-            .with_context(|| format!("writing {}", layout.fetch_target.display()))?;
+            .map_err(|error| Error::Http(format!("{}: {}", fetch_uri, error)))?;
+        let body = response.into_body();
+        let mut reader = body.into_with_config().limit(MAX_DOWNLOAD_SIZE).reader();
+        if let Some(parent) = layout.fetch_target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut file = fs::File::create(&layout.fetch_target)
+            .with_context(|| format!("creating {}", layout.fetch_target.display()))?;
+        std::io::copy(&mut reader, &mut file)
+            .with_context(|| format!("downloading {}", fetch_uri))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", layout.fetch_target.display()))?;
         return Ok(());
     }
 
-    if Path::new(uri).exists() {
-        copy_file_or_dir(Path::new(uri), &layout.fetch_target)?;
+    if Path::new(fetch_uri).exists() {
+        copy_file_or_dir(Path::new(fetch_uri), &layout.fetch_target)?;
         return Ok(());
     }
 
@@ -232,8 +255,19 @@ fn parse_git_uri(uri: &str) -> (&str, Option<String>) {
     }
 }
 
-fn git_environment(port: &Port) -> BTreeMap<String, String> {
+fn safe_git_environment() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    // Archives extract with their original ownership, which makes Git refuse
+    // to work in the source tree ("dubious ownership"). Build work trees are
+    // disposable and owned by the build process, so trust them explicitly.
+    env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+    env.insert("GIT_CONFIG_KEY_0".into(), "safe.directory".into());
+    env.insert("GIT_CONFIG_VALUE_0".into(), "*".into());
+    env
+}
+
+fn git_environment(port: &Port) -> BTreeMap<String, String> {
+    let mut env = safe_git_environment();
     env.insert("GIT_AUTHOR_NAME".into(), port.config.packager_name.clone());
     env.insert(
         "GIT_AUTHOR_EMAIL".into(),
@@ -318,7 +352,9 @@ pub fn unpack(port: &Port, layout: &SourceLayout) -> Result<()> {
         .with_context(|| format!("creating {}", layout.source_base_dir.display()))?;
 
     let archive = &layout.fetch_target;
-    if archive.is_dir() {
+    if layout.no_archive {
+        copy_no_archive(archive, &layout.source_dir, &layout.source_base_dir)?;
+    } else if archive.is_dir() {
         util::copy_dir_all(archive, &layout.source_base_dir)?;
     } else {
         unpack_archive(archive, &layout.source_base_dir)?;
@@ -335,43 +371,146 @@ pub fn unpack(port: &Port, layout: &SourceLayout) -> Result<()> {
     Ok(())
 }
 
-fn unpack_archive(archive: &Path, target: &Path) -> Result<()> {
+/// Copy a `#noarchive` source (an upstream patch file) into the source tree.
+fn copy_no_archive(archive: &Path, source_dir: &Path, source_base_dir: &Path) -> Result<()> {
+    if archive.is_dir() {
+        util::remove_dir_if_exists(source_dir)?;
+        util::copy_dir_all(archive, source_dir)
+    } else {
+        fs::create_dir_all(source_base_dir)
+            .with_context(|| format!("creating {}", source_base_dir.display()))?;
+        fs::create_dir_all(source_dir)
+            .with_context(|| format!("creating {}", source_dir.display()))?;
+        let name = archive
+            .file_name()
+            .ok_or_else(|| Error::msg("noarchive source has no filename"))?;
+        fs::copy(archive, source_dir.join(name)).with_context(|| {
+            format!(
+                "copying noarchive source {} to {}",
+                archive.display(),
+                source_dir.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    Tar,
+    TarGzip,
+    TarBzip2,
+    TarXz,
+    TarZstd,
+    TarLzip,
+    Zip,
+    SevenZip,
+    Unknown,
+}
+
+/// Detect an archive by reading its magic bytes. Downloads such as GNU's
+/// `bash53-001` intentionally have no extension, and Haiku's `tar` does not
+/// always auto-detect compression from content.
+fn detect_archive(archive: &Path) -> ArchiveKind {
+    let mut buffer = [0u8; 512];
+    let read = fs::File::open(archive)
+        .and_then(|mut file| file.read(&mut buffer))
+        .unwrap_or(0);
+    let data = &buffer[..read];
+
+    if data.starts_with(b"\x1f\x8b") {
+        return ArchiveKind::TarGzip;
+    }
+    if data.starts_with(b"BZh") {
+        return ArchiveKind::TarBzip2;
+    }
+    if data.starts_with(b"\xfd7zXZ\x00") {
+        return ArchiveKind::TarXz;
+    }
+    if data.starts_with(b"\x28\xb5\x2f\xfd") {
+        return ArchiveKind::TarZstd;
+    }
+    if data.starts_with(b"LZIP") {
+        return ArchiveKind::TarLzip;
+    }
+    if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
+        return ArchiveKind::Zip;
+    }
+    if data.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return ArchiveKind::SevenZip;
+    }
+    if data.len() >= 262 && &data[257..262] == b"ustar" {
+        return ArchiveKind::Tar;
+    }
+
+    // Fall back to the filename extension for formats without a magic value
+    // in the first block.
     let name = archive
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-
     if name.ends_with(".zip") {
-        let mut command = Command::new("unzip");
-        command.arg("-q").arg(archive).arg("-d").arg(target);
-        return util::run_capture(&mut command).map(|_| ());
+        ArchiveKind::Zip
+    } else if name.ends_with(".7z") {
+        ArchiveKind::SevenZip
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        ArchiveKind::TarGzip
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
+        ArchiveKind::TarBzip2
+    } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        ArchiveKind::TarXz
+    } else if name.ends_with(".tar.zst") {
+        ArchiveKind::TarZstd
+    } else if name.ends_with(".lz") {
+        ArchiveKind::TarLzip
+    } else if name.ends_with(".tar") {
+        ArchiveKind::Tar
+    } else {
+        ArchiveKind::Unknown
     }
+}
 
-    if name.ends_with(".7z") {
-        let mut command = Command::new("7za");
-        command
-            .arg("x")
-            .arg(format!("-o{}", target.display()))
-            .arg(archive);
-        return util::run_capture(&mut command).map(|_| ());
+fn unpack_archive(archive: &Path, target: &Path) -> Result<()> {
+    let kind = detect_archive(archive);
+    match kind {
+        ArchiveKind::Zip => {
+            let mut command = Command::new("unzip");
+            command.arg("-q").arg(archive).arg("-d").arg(target);
+            util::run_capture(&mut command).map(|_| ())
+        }
+        ArchiveKind::SevenZip => {
+            let mut command = Command::new("7za");
+            command
+                .arg("x")
+                .arg(format!("-o{}", target.display()))
+                .arg(archive);
+            util::run_capture(&mut command).map(|_| ())
+        }
+        ArchiveKind::TarZstd => run_tar_pipe("zstd", archive, target),
+        ArchiveKind::TarLzip => run_tar_pipe("lzip", archive, target),
+        ArchiveKind::TarGzip => run_tar_flag("-xzf", archive, target),
+        ArchiveKind::TarBzip2 => run_tar_flag("-xjf", archive, target),
+        ArchiveKind::TarXz => run_tar_flag("-xJf", archive, target),
+        ArchiveKind::Tar | ArchiveKind::Unknown => run_tar_flag("-xf", archive, target),
     }
+}
 
-    if name.ends_with(".lz") {
-        let script = format!(
-            "lzip -dc {} | tar -xf - -C {}",
-            shell_path(archive),
-            shell_path(target)
-        );
-        let mut command = Command::new("bash");
-        command.arg("-c").arg(script);
-        return util::run_capture(&mut command).map(|_| ());
-    }
-
-    // tar handles .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz and .tar.zst when the
-    // corresponding decompressor is installed.
+fn run_tar_flag(flag: &str, archive: &Path, target: &Path) -> Result<()> {
     let mut command = Command::new("tar");
-    command.arg("-xf").arg(archive).arg("-C").arg(target);
+    command.arg(flag).arg(archive).arg("-C").arg(target);
+    util::run_capture(&mut command).map(|_| ())
+}
+
+fn run_tar_pipe(decompressor: &str, archive: &Path, target: &Path) -> Result<()> {
+    let script = format!(
+        "{} -dc {} | tar -xf - -C {}",
+        decompressor,
+        shell_path(archive),
+        shell_path(target)
+    );
+    let mut command = Command::new("bash");
+    command.arg("-c").arg(script);
     util::run_capture(&mut command).map(|_| ())
 }
 
@@ -422,7 +561,8 @@ pub fn apply_patches(port: &Port, layout: &SourceLayout, use_git: bool) -> Resul
                 .arg("-p1")
                 .arg("--index")
                 .arg(patch)
-                .current_dir(&layout.source_dir);
+                .current_dir(&layout.source_dir)
+                .envs(git_environment(port));
             util::run_capture(&mut apply)?;
 
             let mut commit = Command::new("git");
@@ -470,7 +610,8 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
     init.arg("init")
         .arg("-b")
         .arg("main")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut init)?;
 
     let mut config = Command::new("git");
@@ -478,7 +619,8 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("config")
         .arg("gc.auto")
         .arg("0")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut config)?;
 
     let mut symbolic = Command::new("git");
@@ -486,11 +628,16 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("symbolic-ref")
         .arg("HEAD")
         .arg("refs/heads/haikuport")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut symbolic)?;
 
     let mut add = Command::new("git");
-    add.arg("add").arg("-f").arg(".").current_dir(source_dir);
+    add.arg("add")
+        .arg("-f")
+        .arg(".")
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut add)?;
 
     let mut commit = Command::new("git");
@@ -500,33 +647,37 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("import")
         .arg("-q")
         .current_dir(source_dir)
-        .envs(env);
+        .envs(&env);
     util::run_capture(&mut commit)?;
 
     let mut tag = Command::new("git");
     tag.arg("tag")
         .arg("--no-sign")
         .arg("ORIGIN")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut tag)?;
     Ok(())
 }
 
 /// Reset a git-backed source tree to `ORIGIN`.
 pub fn reset_git(source_dir: &Path) -> Result<()> {
+    let env = safe_git_environment();
     let mut reset = Command::new("git");
     reset
         .arg("reset")
         .arg("--hard")
         .arg("ORIGIN")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut reset)?;
     let mut clean = Command::new("git");
     clean
         .arg("clean")
         .arg("-f")
         .arg("-d")
-        .current_dir(source_dir);
+        .current_dir(source_dir)
+        .envs(&env);
     util::run_capture(&mut clean)?;
     Ok(())
 }
@@ -538,4 +689,38 @@ pub fn clean(port: &Port, layout: &SourceLayout) {
     let _ = fs::remove_file(layout.uri_file());
     let _ = util::remove_dir_if_exists(&layout.source_base_dir);
     let _ = port;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn magic_file(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).expect("write magic file");
+        (dir, path)
+    }
+
+    #[test]
+    fn detects_gzip_by_magic_without_extension() {
+        let (_dir, path) = magic_file("source-without-extension", b"\x1f\x8b\x08\x00rest");
+        assert_eq!(detect_archive(&path), ArchiveKind::TarGzip);
+    }
+
+    #[test]
+    fn detects_xz_and_zstd_by_magic() {
+        let (_dir, xz) = magic_file("source", b"\xfd7zXZ\x00rest");
+        assert_eq!(detect_archive(&xz), ArchiveKind::TarXz);
+        let (_dir2, zstd) = magic_file("source2", b"\x28\xb5\x2f\xfdrest");
+        assert_eq!(detect_archive(&zstd), ArchiveKind::TarZstd);
+    }
+
+    #[test]
+    fn detects_zip_and_7z() {
+        let (_dir, zip) = magic_file("archive", b"PK\x03\x04rest");
+        assert_eq!(detect_archive(&zip), ArchiveKind::Zip);
+        let (_dir2, seven) = magic_file("archive2", b"7z\xbc\xaf\x27\x1crest");
+        assert_eq!(detect_archive(&seven), ArchiveKind::SevenZip);
+    }
 }

@@ -342,7 +342,18 @@ fn build_recipe(input: &ParseInput, parsed: ParsedRecipe, is_meta_port: bool) ->
 
     let mut sources = Vec::new();
     let mut indices: Vec<&String> = base.source_uri.keys().collect();
-    indices.sort_by(|a, b| natural_cmp(a, b));
+    // Ensure the main source (index "1") is first. Additional indexed sources
+    // such as "001" compare equal to "1" naturally, so use an explicit
+    // primary-source rule before falling back to natural ordering.
+    indices.sort_by(|a, b| {
+        let a_main = a.as_str() == "1";
+        let b_main = b.as_str() == "1";
+        match (a_main, b_main) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => natural_cmp(a, b),
+        }
+    });
     for index in indices {
         let uris = base.source_uri.get(index).cloned().unwrap_or_default();
         if uris.is_empty() {

@@ -1,8 +1,13 @@
 //! Small blocking HTTP client for the buildmaster API.
 
+use std::fs;
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+
+const MAX_DOWNLOAD_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 
 pub struct Client {
     base: String,
@@ -92,14 +97,26 @@ impl Client {
             .with_context(|| format!("parsing PUT {} response: {}", self.url(path), text))
     }
 
-    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+    /// Stream a response to a file without buffering it in memory.
+    pub fn download_to(&self, path: &str, target: &Path) -> Result<()> {
         let response = self
             .get(path)
             .call()
             .with_context(|| format!("GET {}", self.url(path)))?;
-        response
-            .into_body()
-            .read_to_vec()
-            .with_context(|| format!("reading GET {}", self.url(path)))
+        let body = response.into_body();
+        let mut reader = body.into_with_config().limit(MAX_DOWNLOAD_SIZE).reader();
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let partial = target.with_extension("partial");
+        let mut file = fs::File::create(&partial)
+            .with_context(|| format!("creating {}", partial.display()))?;
+        std::io::copy(&mut reader, &mut file)
+            .with_context(|| format!("downloading {}", self.url(path)))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", partial.display()))?;
+        fs::rename(&partial, target)
+            .with_context(|| format!("renaming {} to {}", partial.display(), target.display()))?;
+        Ok(())
     }
 }

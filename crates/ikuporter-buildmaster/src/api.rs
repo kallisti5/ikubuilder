@@ -320,7 +320,10 @@ async fn enqueue(
     }
 
     let repository = app.repository.clone();
-    let plan = tokio::task::spawn_blocking(move || repository.build_plan(&targets)).await??;
+    let plan = tokio::task::spawn_blocking(move || {
+        repository.build_plan_with_progress(&targets, |message| tracing::info!("{}", message))
+    })
+    .await??;
 
     let mut state = app.state.write().await;
     let response = scheduler::apply_plan(

@@ -15,7 +15,6 @@ use ikuporter_core::platform::Platform;
 use ikuporter_core::policy::Policy;
 use ikuporter_core::port::PortOptions;
 use ikuporter_core::repository::Repository;
-use ikuporter_core::util;
 use ikuporter_protocol::{
     ArtifactMeta, BuildJob, BuilderRegistration, ClaimRequest, ClaimResponse, Heartbeat,
     HeartbeatResponse, JobCompletion, LogChunk,
@@ -322,17 +321,45 @@ fn download_dependencies(
     config: &Config,
     log: &mut LogForwarder,
 ) -> Result<()> {
-    for dependency in &job.spec.dependencies {
+    let total = job.spec.dependencies.len();
+    if total == 0 {
+        log.push("job has no dependency packages");
+        return Ok(());
+    }
+
+    log.push(&format!("job has {} dependency package(s)", total));
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    for (index, dependency) in job.spec.dependencies.iter().enumerate() {
         let target = config.packages_path.join(&dependency.hpkg_name);
         if target.is_file() {
+            cached += 1;
+            log.push(&format!(
+                "dependency {}/{} already present: {}",
+                index + 1,
+                total,
+                dependency.hpkg_name
+            ));
             continue;
         }
-        log.push(&format!("downloading {}", dependency.hpkg_name));
-        let bytes = client
-            .get_bytes(&format!("/api/v1/packages/{}", dependency.hpkg_name))
+        log.push(&format!(
+            "dependency {}/{}: downloading {}",
+            index + 1,
+            total,
+            dependency.hpkg_name
+        ));
+        client
+            .download_to(
+                &format!("/api/v1/packages/{}", dependency.hpkg_name),
+                &target,
+            )
             .with_context(|| format!("downloading {}", dependency.hpkg_name))?;
-        util::write_atomic(&target, &bytes)?;
+        downloaded += 1;
     }
+    log.push(&format!(
+        "dependency download complete ({} fetched, {} cached)",
+        downloaded, cached
+    ));
     Ok(())
 }
 
