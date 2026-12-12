@@ -125,6 +125,12 @@ not occur. `--force` discards the state and reapplies from a fresh unpack.
 * `$prefix`, `$libDir`, `$includeDir`, ... are redirected into that tree;
 * `$portPackageLinksDir` is redirected to a staging `packages/` tree, so
   `packageEntries`, `getPackagePrefix` and the usual recipe helpers work;
+* staged link directories mirror packagefs: both provides and requires are
+  lower-case `lib~`/`cmd~`/`devel~` links, with system providers pointing at
+  `/boot/system` and sibling sub-packages pointing at their staged `.self`;
+* packaged ELF executables and shared objects are scanned for `libstdc++`; the
+  package gains a `lib:libstdc++` requirement when it is not already declared or
+  provided, matching HaikuPorter's policy;
 * `package create` runs on the staged directory.
 
 On Haiku, `BUILD`/`INSTALL`/`TEST` run inside a chroot rooted at the port's work
@@ -144,7 +150,8 @@ directory (`sandbox.rs`):
   `libc::chroot` before `exec`-ing `/bin/bash`, so the agent's worker threads are
   never used after `fork`;
 * inside the chroot a writable `/packages` overlay combines the packagefs links
-  with the staged package links, including generated `lib~`/`cmd~` provide links;
+  with the staged package links, including generated `lib~`/`cmd~` provide and
+  require links;
 * `$prefix` is `/packages/<revisioned-name>/.self`, which resolves through the
   overlay to the staged install tree;
 * after the phases, `cleanup_chroot.sh` unmounts `/dev` and `boot/system` and
@@ -166,9 +173,6 @@ toolchains require:
   indexed patch source;
 * each package gets a pre-created `settings` directory, and empty ones are
   removed before packaging;
-* `LIBS=-lnetwork` is exported for primary-architecture builds so autotools
-  checks such as `getpeername` succeed (Haiku keeps socket functions in
-  `libnetwork`);
 * `CFLAGS`/`CXXFLAGS` default to `-O2 -fcommon` (`-g` when debug-info packages
   are defined) because GCC 10+ switched to `-fno-common`, which old build
   systems such as bash's termcap/readline do not tolerate;

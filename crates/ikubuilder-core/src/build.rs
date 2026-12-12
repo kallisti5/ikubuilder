@@ -749,6 +749,15 @@ fn create_package<F>(
 where
     F: FnMut(&str),
 {
+    let mut package = package.clone();
+    policy.add_implicit_requires(
+        &mut package,
+        install_dir,
+        port.secondary_architecture
+            .as_ref()
+            .map(|architecture| architecture.as_str()),
+    )?;
+
     fs::create_dir_all(install_dir)
         .with_context(|| format!("creating {}", install_dir.display()))?;
 
@@ -766,7 +775,7 @@ where
     let package_info = package.render_package_info(&port.config, recipe, true);
     util::write_atomic(install_dir.join(".PackageInfo"), package_info.as_bytes())?;
 
-    policy.check_package_directory(&port.name, package, install_dir)?;
+    policy.check_package_directory(&port.name, &package, install_dir)?;
     remove_empty_top_level_dirs(install_dir);
 
     if let Some(mimeset) = port.config.mimeset_command() {

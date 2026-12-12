@@ -1,6 +1,10 @@
 //! Packaging policy checks.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -62,6 +66,61 @@ impl Policy {
         violations
     }
 
+    /// Add requirements for libraries that ELF files in the package use but
+    /// that are neither declared nor provided by the package.
+    ///
+    /// HaikuPorter special-cases libstdc++ this way. Other missing libraries
+    /// are reported by its policy; for now we add the C++ runtime requirement
+    /// so C++ packages remain installable independent of the host's package
+    /// set.
+    pub fn add_implicit_requires(
+        &self,
+        package: &mut Package,
+        install_dir: &Path,
+        secondary_architecture: Option<&str>,
+    ) -> Result<()> {
+        if package.is_source() {
+            return Ok(());
+        }
+
+        let suffix = secondary_architecture
+            .map(|arch| format!("_{}", arch))
+            .unwrap_or_default();
+        let requirement = format!("lib:libstdc++{}", suffix);
+
+        let declared: BTreeSet<String> = package
+            .keys
+            .requires
+            .iter()
+            .filter_map(|entry| entry.split_whitespace().next())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if declared.contains(&requirement.to_ascii_lowercase()) {
+            return Ok(());
+        }
+
+        let provided: BTreeSet<String> = package
+            .keys
+            .provides
+            .iter()
+            .filter_map(|entry| entry.split_whitespace().next())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if provided.contains(&requirement.to_ascii_lowercase()) {
+            return Ok(());
+        }
+
+        let mut files = Vec::new();
+        collect_regular_files(install_dir, &mut files)?;
+        if files
+            .iter()
+            .any(|path| elf_needs_libstdcxx(path).unwrap_or(false))
+        {
+            package.keys.requires.push(requirement);
+        }
+        Ok(())
+    }
+
     fn record(&mut self, port: &str, message: String) -> Result<()> {
         self.violations.push(Violation {
             port: port.to_string(),
@@ -116,4 +175,51 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+fn collect_regular_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_regular_files(&path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn elf_needs_libstdcxx(path: &Path) -> Result<bool> {
+    let mut header = [0u8; 18];
+    let mut file = fs::File::open(path)?;
+    if file.read_exact(&mut header).is_err() {
+        return Ok(false);
+    }
+    if &header[0..4] != b"\x7fELF" {
+        return Ok(false);
+    }
+    let little_endian = match header[5] {
+        1 => true,
+        2 => false,
+        _ => return Ok(false),
+    };
+    let object_type = if little_endian {
+        u16::from_le_bytes([header[16], header[17]])
+    } else {
+        u16::from_be_bytes([header[16], header[17]])
+    };
+    // Only executable and shared objects have a dynamic section.
+    if object_type != 2 && object_type != 3 {
+        return Ok(false);
+    }
+
+    let Ok(output) = Command::new("readelf").arg("-d").arg(path).output() else {
+        return Ok(false);
+    };
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).contains("libstdc++.so"))
 }

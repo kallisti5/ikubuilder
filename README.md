@@ -213,8 +213,8 @@ Implemented today:
   validation, magic-byte archive detection, `#noarchive` sources and patching
 * idempotent patch state: flags and `PATCH_FUNCTION` git tags let reruns reuse
   an already-patched tree and skip both local patches and recipe `PATCH()`
-* native Haiku compatibility defaults (`-lnetwork`, `-fcommon`, staged settings
-  directories, main-source action directory)
+* native Haiku compatibility defaults (`-fcommon`, staged settings directories,
+  main-source action directory)
 * the build pipeline with a staged install, `package create`, and sidecar
   dependency info
 * a Haiku chroot sandbox: packagefs, bind-mounted `/dev`, an exact recursively
