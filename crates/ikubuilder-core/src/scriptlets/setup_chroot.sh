@@ -72,5 +72,11 @@ if [[ -n $crossSysrootDir ]]; then
 fi
 
 # mount dev and system-packagefs
-mount -t bindfs -p "source /dev" dev
+if $devFilterEnabled; then
+	# Only expose the devices builds need. This requires a bindfs add-on
+	# with include/exclude filtering support.
+	mount -t bindfs -ro -p "source=/dev;include=$devInclude" dev
+else
+	mount -t bindfs -p "source /dev" dev
+fi
 mount -t packagefs -p "type system" boot/system

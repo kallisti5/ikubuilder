@@ -12,11 +12,110 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::error::{Context, Error, Result};
 use crate::port::Port;
 use crate::scriptlets;
 use crate::shell;
+
+/// Devices that are useful inside a build chroot. Everything else in the
+/// host's `/dev` (disks, graphics, input, USB, ...) is hidden when bindfs
+/// supports filtering.
+pub const DEFAULT_DEV_INCLUDE: &str =
+    "null,zero,full,random,urandom,tty,ptmx,pt,tt,console,dprintf";
+
+/// Detect whether the installed bindfs add-on understands the `include` and
+/// `exclude` mount parameters.
+///
+/// The reliable check is a short mount probe; without root (or outside Haiku)
+/// fall back to scanning the bindfs add-on for the parameter strings.
+pub fn bindfs_filter_supported() -> bool {
+    static SUPPORT: OnceLock<bool> = OnceLock::new();
+    *SUPPORT.get_or_init(|| match probe_bindfs_filter() {
+        Some(supported) => supported,
+        None => bindfs_module_has_filter_strings(),
+    })
+}
+
+fn probe_bindfs_filter() -> Option<bool> {
+    if unsafe { libc::geteuid() } != 0 || !Path::new("/boot/system/bin/mount").is_file() {
+        return None;
+    }
+
+    let temp = tempfile::Builder::new()
+        .prefix("ikubuilder-bindfs-probe-")
+        .tempdir()
+        .ok()?;
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    std::fs::create_dir_all(&source).ok()?;
+    std::fs::create_dir_all(&target).ok()?;
+    std::fs::write(source.join("visible"), b"").ok()?;
+    std::fs::write(source.join("hidden"), b"").ok()?;
+    std::fs::write(source.join("excluded"), b"").ok()?;
+
+    let parameters = format!(
+        "source={};include=visible,excluded;exclude=excluded",
+        source.display()
+    );
+    let mounted = Command::new("/boot/system/bin/mount")
+        .arg("-t")
+        .arg("bindfs")
+        .arg("-ro")
+        .arg("-p")
+        .arg(&parameters)
+        .arg(&target)
+        .output()
+        .ok()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+
+    let result = if mounted {
+        Some(
+            target.join("visible").exists()
+                && !target.join("hidden").exists()
+                && !target.join("excluded").exists(),
+        )
+    } else {
+        None
+    };
+
+    if mounted {
+        let _ = Command::new("/boot/system/bin/unmount")
+            .arg(&target)
+            .output();
+    }
+    result
+}
+
+fn bindfs_module_has_filter_strings() -> bool {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("IKUBUILDER_BINDFS_MODULE") {
+        candidates.push(PathBuf::from(path));
+    }
+    candidates.extend([
+        PathBuf::from("/boot/system/add-ons/kernel/file_systems/bindfs"),
+        PathBuf::from("/boot/system/non-packaged/add-ons/kernel/file_systems/bindfs"),
+        PathBuf::from("/boot/home/config/non-packaged/add-ons/kernel/file_systems/bindfs"),
+    ]);
+
+    module_has_filter_strings(&candidates)
+}
+
+fn module_has_filter_strings(candidates: &[PathBuf]) -> bool {
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.windows(8).any(|window| window == b"include\0")
+            && bytes.windows(8).any(|window| window == b"exclude\0")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// A prepared chroot sandbox rooted at a port's work directory.
 pub struct Sandbox {
@@ -160,6 +259,16 @@ impl Sandbox {
             "networkEnabled".to_string(),
             if self.allow_network { "true" } else { "false" }.to_string(),
         );
+        variables.insert(
+            "devFilterEnabled".to_string(),
+            if bindfs_filter_supported() {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
+        );
+        variables.insert("devInclude".to_string(), DEFAULT_DEV_INCLUDE.to_string());
         if let Some(cross) = &self.cross_sysroot_dir {
             variables.insert("crossSysrootDir".to_string(), cross.display().to_string());
         }
@@ -372,5 +481,24 @@ mod tests {
             variables["ikubuilderStagePrefix"],
             "/packaging/links/yara-4.4.0-2/.self"
         );
+    }
+
+    #[test]
+    fn default_dev_include_keeps_required_devices() {
+        assert!(DEFAULT_DEV_INCLUDE.split(',').any(|name| name == "null"));
+        assert!(DEFAULT_DEV_INCLUDE.split(',').any(|name| name == "random"));
+        assert!(!DEFAULT_DEV_INCLUDE.split(',').any(|name| name == "disk"));
+    }
+
+    #[test]
+    fn module_filter_strings_are_detected() {
+        let temp = tempfile::tempdir().unwrap();
+        let filtered = temp.path().join("bindfs-filtered");
+        std::fs::write(&filtered, b"prefix\0include\0middle\0exclude\0suffix").unwrap();
+        assert!(module_has_filter_strings(&[filtered]));
+
+        let unfiltered = temp.path().join("bindfs-unfiltered");
+        std::fs::write(&unfiltered, b"prefix\0include\0suffix").unwrap();
+        assert!(!module_has_filter_strings(&[unfiltered]));
     }
 }

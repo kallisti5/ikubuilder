@@ -309,6 +309,15 @@ where
     port.create_work_dirs()?;
 
     log(&format!(
+        "host security: dev bindfs filter: {}",
+        if crate::sandbox::bindfs_filter_supported() {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+
+    log(&format!(
         "building {} revision {} for {}",
         port.versioned_name(),
         recipe.revision,

@@ -136,9 +136,15 @@ not occur. `--force` discards the state and reapplies from a fresh unpack.
 On Haiku, `BUILD`/`INSTALL`/`TEST` run inside a chroot rooted at the port's work
 directory (`sandbox.rs`):
 
+* at build start the host is probed for bindfs `include`/`exclude` filter
+  support and reports `host security: dev bindfs filter: yes/no`;
 * the embedded `setup_chroot.sh` creates the chroot skeleton, symlinks the
   resolved activation package set into `boot/system/packages`, bind-mounts
   `/dev`, and mounts packagefs on `boot/system`;
+* when filtering is available, `/dev` is mounted read-only with an allowlist
+  (`null`, `zero`, `full`, `random`, `urandom`, tty/ptmx/pt/tt, `console`,
+  `dprintf`), keeping disks, graphics, input, USB and other host devices out of
+  the build; otherwise it falls back to the unfiltered bind mount;
 * the activation set is computed by `Repository::activation_packages`: it starts
   from build requirements, build prerequisites, runtime requirements and
   scriptlet prerequisites, then recursively follows the runtime requirements of

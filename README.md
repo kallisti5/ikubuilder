@@ -217,9 +217,10 @@ Implemented today:
   main-source action directory)
 * the build pipeline with a staged install, `package create`, and sidecar
   dependency info
-* a Haiku chroot sandbox: packagefs, bind-mounted `/dev`, an exact recursively
-  resolved package activation set (missing dependencies are fatal), a
-  `/packages` overlay for staged package links, and automatic mount cleanup
+* a Haiku chroot sandbox: packagefs, bind-mounted `/dev` (filtered read-only
+  when the host bindfs add-on supports include/exclude filtering), an exact
+  recursively resolved package activation set (missing dependencies are fatal),
+  a `/packages` overlay for staged package links, and automatic mount cleanup
 * the buildmaster server, scheduler, lease handling, HTTP API, dashboard and
   pull-based builder agent
 * static musl builds
