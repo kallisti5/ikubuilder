@@ -137,7 +137,9 @@ On Haiku, `BUILD`/`INSTALL`/`TEST` run inside a chroot rooted at the port's work
 directory (`sandbox.rs`):
 
 * at build start the host is probed for bindfs `include`/`exclude` filter
-  support and reports `host security: dev bindfs filter: yes/no`;
+  support and RenkuOS team-jail support, reporting
+  `host security: dev bindfs filter: yes/no` and
+  `host security: process jail: yes/no`;
 * the embedded `setup_chroot.sh` creates the chroot skeleton, symlinks the
   resolved activation package set into `boot/system/packages`, bind-mounts
   `/dev`, and mounts packagefs on `boot/system`;
@@ -153,8 +155,9 @@ directory (`sandbox.rs`):
   A previously built copy of the port itself is never used to satisfy its own
   tools;
 * the chrooted process is started with `Command::pre_exec` calling
-  `libc::chroot` before `exec`-ing `/bin/bash`, so the agent's worker threads are
-  never used after `fork`;
+  `enter_team_jail()` (when RenkuOS team jails are available) and `libc::chroot`
+  before `exec`-ing `/bin/bash`, so the agent's worker threads are never used
+  after `fork`; jailed build teams inherit the jail for all child processes;
 * inside the chroot a writable `/packages` overlay combines the packagefs links
   with the staged package links, including generated `lib~`/`cmd~` provide and
   require links;

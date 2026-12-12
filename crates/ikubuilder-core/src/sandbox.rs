@@ -376,10 +376,14 @@ impl Sandbox {
                 self.root.display()
             ))
         })?;
+        let use_jail = crate::jail::team_jail_supported();
         // `pre_exec` runs in the forked child immediately before exec. Keep the
         // closure to syscall-level operations only.
         unsafe {
             command.pre_exec(move || {
+                if use_jail {
+                    crate::jail::enter_team_jail()?;
+                }
                 if libc::chroot(root.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }

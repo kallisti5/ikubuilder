@@ -20,6 +20,7 @@ pub mod build;
 pub mod config;
 pub mod dependency;
 pub mod error;
+pub mod jail;
 pub mod package;
 pub mod platform;
 pub mod policy;

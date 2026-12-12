@@ -316,6 +316,14 @@ where
             "no"
         }
     ));
+    log(&format!(
+        "host security: process jail: {}",
+        if crate::jail::team_jail_supported() {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
 
     log(&format!(
         "building {} revision {} for {}",
