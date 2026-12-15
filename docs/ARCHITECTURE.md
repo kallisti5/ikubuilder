@@ -155,9 +155,10 @@ directory (`sandbox.rs`):
   A previously built copy of the port itself is never used to satisfy its own
   tools;
 * the chrooted process is started with `Command::pre_exec` calling
-  `enter_team_jail()` (when RenkuOS team jails are available) and `libc::chroot`
-  before `exec`-ing `/bin/bash`, so the agent's worker threads are never used
-  after `fork`; jailed build teams inherit the jail for all child processes;
+  `libc::chroot` and then `enter_team_jail()` (when RenkuOS team jails are
+  available) before `exec`-ing `/bin/bash`, so the agent's worker threads are
+  never used after `fork`; entering a chroot is not permitted from a jailed
+  process, and jailed build teams inherit the jail for all child processes;
 * inside the chroot a writable `/packages` overlay combines the packagefs links
   with the staged package links, including generated `lib~`/`cmd~` provide and
   require links;

@@ -25,8 +25,9 @@ pub fn team_jail_supported() -> bool {
 
 /// Enter a new jail for the current team.
 ///
-/// Must only be called from the team's main thread before `exec()`. The jail is
-/// inherited by all children created afterwards.
+/// Must only be called from the team's main thread before `exec()`, after any
+/// `chroot()` because entering a chroot is not allowed from a jailed process.
+/// The jail is inherited by all children created afterwards.
 pub fn enter_team_jail() -> std::io::Result<()> {
     let function = enter_team_jail_function().ok_or_else(|| {
         std::io::Error::new(
