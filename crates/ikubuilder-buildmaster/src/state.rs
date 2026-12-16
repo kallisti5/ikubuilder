@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ikubuilder_core::dependency::versioned_name_from_hpkg;
+use ikubuilder_core::dependency::revisioned_name_from_hpkg;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
     BuildJob, BuildRun, BuilderInfo, JobCounts, JobState, ServerStatus,
@@ -161,11 +161,11 @@ impl Store {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".hpkg") {
-                if let Some(versioned) = versioned_name_from_hpkg(&name) {
-                    available.insert(versioned);
+                if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
+                    available.insert(revisioned);
                 }
-            } else if let Some(versioned) = name.strip_suffix(".DependencyInfo") {
-                available.insert(versioned.to_string());
+            } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
+                available.insert(revisioned.to_string());
             }
         }
         available
@@ -217,5 +217,34 @@ impl Store {
 
     pub fn read_log(&self, job_id: Uuid) -> String {
         fs::read_to_string(self.log_path(job_id)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_available_tracks_package_revision() {
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-state-test-{}",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&dir).expect("open test store");
+        fs::write(store.packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
+        fs::write(
+            store
+                .packages_dir
+                .join("foo-1.2-4-x86_64.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
+
+        let available = store.scan_available();
+        assert!(available.contains("foo-1.2-3"));
+        assert!(available.contains("foo-1.2-4"));
+        assert!(!available.contains("foo-1.2"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

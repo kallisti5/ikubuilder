@@ -91,7 +91,7 @@ impl Package {
     }
 
     pub fn dependency_info_name(&self) -> String {
-        format!("{}.DependencyInfo", self.versioned_name())
+        format!("{}.DependencyInfo", self.revisioned_name())
     }
 
     pub fn provides(&self) -> &[String] {
@@ -133,6 +133,7 @@ impl Package {
         let info = DependencyInfo {
             name: self.name.clone(),
             version: self.version.clone(),
+            revision: self.revision,
             architecture: self.architecture.to_string(),
             provides: self.keys.provides.clone(),
             requires: clean_requires(&self.keys.requires),
@@ -355,6 +356,8 @@ fn write_source_urls(out: &mut String, sources: &[SourceSpec]) {
 pub struct DependencyInfo {
     pub name: String,
     pub version: String,
+    #[serde(default = "default_revision")]
+    pub revision: u32,
     pub architecture: String,
     pub provides: Vec<String>,
     #[serde(default)]
@@ -367,9 +370,17 @@ pub struct DependencyInfo {
     pub test_requires: Vec<String>,
 }
 
+fn default_revision() -> u32 {
+    1
+}
+
 impl DependencyInfo {
     pub fn versioned_name(&self) -> String {
         format!("{}-{}", self.name, self.version)
+    }
+
+    pub fn revisioned_name(&self) -> String {
+        format!("{}-{}-{}", self.name, self.version, self.revision)
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -458,7 +469,7 @@ impl PackageArtifact {
         PackageArtifact {
             name: package.name.clone(),
             version: package.version.clone(),
-            versioned_name: package.versioned_name(),
+            versioned_name: package.revisioned_name(),
             hpkg_name: package.hpkg_name(),
             architecture: package.architecture.to_string(),
             extension: package.extension.clone(),
@@ -469,4 +480,53 @@ impl PackageArtifact {
 /// Architectures helper used by callers that need an empty set.
 pub fn empty_architectures() -> Architectures {
     Architectures::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artifact_and_dependency_info_keep_revision() {
+        let package = Package {
+            port_name: "foo".to_string(),
+            base_name: "foo".to_string(),
+            extension: String::new(),
+            package_type: PackageType::General,
+            name: "foo".to_string(),
+            version: "1.2".to_string(),
+            revision: 3,
+            architecture: Arch::new("x86_64"),
+            keys: PackageKeys::default(),
+            is_rigged_source_package: false,
+            scriptlet_prefix: None,
+        };
+
+        assert_eq!(package.dependency_info_name(), "foo-1.2-3.DependencyInfo");
+        let artifact = PackageArtifact::from_package(&package);
+        assert_eq!(artifact.versioned_name, "foo-1.2-3");
+        assert_eq!(artifact.hpkg_name, "foo-1.2-3-x86_64.hpkg");
+
+        let info = DependencyInfo {
+            name: "foo".to_string(),
+            version: "1.2".to_string(),
+            revision: 3,
+            architecture: "x86_64".to_string(),
+            provides: Vec::new(),
+            requires: Vec::new(),
+            build_requires: Vec::new(),
+            build_prerequires: Vec::new(),
+            test_requires: Vec::new(),
+        };
+        let json = serde_json::to_vec(&info).unwrap();
+        let parsed: DependencyInfo = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed.revision, 3);
+        assert_eq!(parsed.revisioned_name(), "foo-1.2-3");
+
+        // Older sidecars without a revision field still parse as revision 1.
+        let old_json = br#"{"name":"foo","version":"1.2","architecture":"x86_64","provides":[]}"#;
+        let old: DependencyInfo = serde_json::from_slice(old_json).unwrap();
+        assert_eq!(old.revision, 1);
+        assert_eq!(old.revisioned_name(), "foo-1.2-1");
+    }
 }

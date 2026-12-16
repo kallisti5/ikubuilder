@@ -139,6 +139,7 @@ impl std::fmt::Display for ResolvableExpression {
 pub struct PackageRecord {
     pub name: String,
     pub version: String,
+    pub revision: u32,
     pub architecture: String,
     pub provides: Vec<Resolvable>,
     pub requires: Vec<String>,
@@ -156,10 +157,15 @@ impl PackageRecord {
         format!("{}-{}", self.name, self.version)
     }
 
+    pub fn revisioned_name(&self) -> String {
+        format!("{}-{}-{}", self.name, self.version, self.revision)
+    }
+
     pub fn from_package(port_id: &str, package: &Package) -> Self {
         PackageRecord {
             name: package.name.clone(),
             version: package.version.clone(),
+            revision: package.revision,
             architecture: package.architecture.to_string(),
             provides: package
                 .keys
@@ -182,6 +188,7 @@ impl PackageRecord {
         PackageRecord {
             name: info.name.clone(),
             version: info.version.clone(),
+            revision: info.revision,
             architecture: info.architecture.clone(),
             provides: info
                 .provides
@@ -418,28 +425,28 @@ impl<'a> BuildGraph<'a> {
                 // Those are produced by the same job, so they are satisfied but
                 // must not become a downloaded dependency.
                 if provider.port_id.as_deref() == Some(port_id) {
-                    present.insert(provider.versioned_name());
+                    present.insert(provider.revisioned_name());
                     continue;
                 }
 
                 let provider_present = self.is_present(&provider);
                 if let Some(hpkg_name) = &provider.hpkg_name {
                     dependencies.insert(
-                        provider.versioned_name(),
+                        provider.revisioned_name(),
                         DependencyArtifact {
-                            versioned_name: provider.versioned_name(),
+                            versioned_name: provider.revisioned_name(),
                             hpkg_name: hpkg_name.clone(),
                             present: provider_present,
                         },
                     );
                 }
                 if provider_present {
-                    present.insert(provider.versioned_name());
+                    present.insert(provider.revisioned_name());
                     continue;
                 }
                 if let Some(provider_port_id) = &provider.port_id {
                     self.visit(provider_port_id, false, state, stack, resolved)?;
-                    missing.insert(provider.versioned_name());
+                    missing.insert(provider.revisioned_name());
                 } else {
                     // A record without a port cannot be built.
                     return Err(Error::Resolution(format!(
@@ -486,7 +493,7 @@ impl<'a> BuildGraph<'a> {
         if record.present {
             return true;
         }
-        if self.available.contains(&record.versioned_name()) {
+        if self.available.contains(&record.revisioned_name()) {
             return true;
         }
         if let Some(hpkg) = &record.hpkg_name {
@@ -548,6 +555,20 @@ pub fn versioned_name_from_hpkg(filename: &str) -> Option<String> {
     Some(name_and_version.to_string())
 }
 
+/// Derive a revisioned package name (`name-version-revision`) from an `.hpkg`
+/// filename.
+pub fn revisioned_name_from_hpkg(filename: &str) -> Option<String> {
+    let stem = filename.strip_suffix(".hpkg")?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _architecture = parts.next()?;
+    let revision = parts.next()?;
+    if !revision.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let name_and_version = parts.next()?;
+    Some(format!("{}-{}", name_and_version, revision))
+}
+
 /// Collect records for packages already present in a package directory.
 pub fn present_records(packages_dir: &std::path::Path) -> Vec<PackageRecord> {
     let mut records = Vec::new();
@@ -604,9 +625,11 @@ pub fn read_hpkg_record(
         }
     }
     let hpkg_name = path.file_name()?.to_string_lossy().to_string();
+    let (version, revision) = split_version_revision(&version?);
     Some(PackageRecord {
         name: name?,
-        version: version?,
+        version,
+        revision,
         architecture: architecture.unwrap_or_else(|| "unknown".to_string()),
         provides,
         requires,
@@ -618,6 +641,21 @@ pub fn read_hpkg_record(
         extension: None,
         present: true,
     })
+}
+
+/// The `package` tool reports the Haiku package version as `version-revision`.
+fn split_version_revision(value: &str) -> (String, u32) {
+    if let Some((base, revision)) = value.rsplit_once('-') {
+        if !base.is_empty()
+            && !revision.is_empty()
+            && revision.chars().all(|c| c.is_ascii_digit())
+        {
+            if let Ok(revision) = revision.parse::<u32>() {
+                return (base.to_string(), revision);
+            }
+        }
+    }
+    (value.to_string(), 1)
 }
 
 /// Sources that are based on a package (rather than a URL).
@@ -672,11 +710,91 @@ mod tests {
     }
 
     #[test]
+    fn revisioned_name_from_hpkg_keeps_revision() {
+        assert_eq!(
+            revisioned_name_from_hpkg("foo-1.2-3-x86_64.hpkg").as_deref(),
+            Some("foo-1.2-3")
+        );
+        assert_eq!(
+            revisioned_name_from_hpkg("foo_bar-2.0-1-any.hpkg").as_deref(),
+            Some("foo_bar-2.0-1")
+        );
+        assert_eq!(revisioned_name_from_hpkg("not-a-package.txt"), None);
+    }
+
+    #[test]
+    fn package_record_revisioned_name_includes_revision() {
+        let record = PackageRecord {
+            name: "foo".into(),
+            version: "1.2".into(),
+            revision: 3,
+            architecture: "x86_64".into(),
+            provides: vec![provide("foo = 1.2")],
+            requires: Vec::new(),
+            build_requires: Vec::new(),
+            build_prerequires: Vec::new(),
+            test_requires: Vec::new(),
+            hpkg_name: Some("foo-1.2-3-x86_64.hpkg".into()),
+            port_id: Some("foo-1.2".into()),
+            extension: Some(String::new()),
+            present: false,
+        };
+        assert_eq!(record.versioned_name(), "foo-1.2");
+        assert_eq!(record.revisioned_name(), "foo-1.2-3");
+    }
+
+    #[test]
+    fn old_revision_does_not_make_new_revision_present() {
+        let mut record = PackageRecord {
+            name: "foo".into(),
+            version: "1.2".into(),
+            revision: 2,
+            architecture: "x86_64".into(),
+            provides: vec![provide("foo = 1.2")],
+            requires: Vec::new(),
+            build_requires: Vec::new(),
+            build_prerequires: Vec::new(),
+            test_requires: Vec::new(),
+            hpkg_name: Some("foo-1.2-2-x86_64.hpkg".into()),
+            port_id: Some("foo-1.2".into()),
+            extension: Some(String::new()),
+            present: false,
+        };
+
+        let mut available = BTreeSet::new();
+        available.insert("foo-1.2-1".to_string());
+        available.insert("foo-1.2-1-x86_64.hpkg".to_string());
+        let graph = BuildGraph {
+            ports: &[],
+            port_by_id: BTreeMap::new(),
+            name_to_ids: BTreeMap::new(),
+            index: ProvidesIndex::new(),
+            available,
+            implicit: BTreeSet::new(),
+        };
+        assert!(!graph.is_present(&record));
+
+        record.hpkg_name = Some("foo-1.2-2-x86_64.hpkg".into());
+        let mut available = BTreeSet::new();
+        available.insert("foo-1.2-2".to_string());
+        let graph = BuildGraph {
+            ports: &[],
+            port_by_id: BTreeMap::new(),
+            name_to_ids: BTreeMap::new(),
+            index: ProvidesIndex::new(),
+            available,
+            implicit: BTreeSet::new(),
+        };
+        assert!(graph.is_present(&record));
+    }
+
+    #[test]
     fn provides_index_prefers_present_packages() {
         let mut index = ProvidesIndex::new();
         let mut recipe = PackageRecord {
             name: "foo".into(),
             version: "1.0".into(),
+            revision: 1,
             architecture: "x86_64".into(),
             provides: vec![provide("foo = 1.0")],
             requires: Vec::new(),

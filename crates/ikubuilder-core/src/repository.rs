@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::architecture::Arch;
 use crate::config::Config;
 use crate::dependency::{
-    present_records, read_hpkg_record, versioned_name_from_hpkg, BuildGraph, BuildPlanItem,
+    present_records, read_hpkg_record, revisioned_name_from_hpkg, BuildGraph, BuildPlanItem,
     PackageRecord, ProvidesIndex, Resolvable, ResolvableExpression,
 };
 use crate::error::{Context, Error, Result};
@@ -527,11 +527,11 @@ impl Repository {
                 directory.display()
             ));
             for record in present_records(directory) {
-                if !hpkg_paths.contains_key(&record.versioned_name()) {
+                if !hpkg_paths.contains_key(&record.revisioned_name()) {
                     stale_sidecars += 1;
                     continue;
                 }
-                by_name.entry(record.versioned_name()).or_insert(record);
+                by_name.entry(record.revisioned_name()).or_insert(record);
             }
         }
         if stale_sidecars > 0 {
@@ -559,7 +559,7 @@ impl Repository {
                         progress(&format!("  inspected {} installed package(s)", inspected));
                     }
                     if let Some(record) = read_hpkg_record(&path, &package_command) {
-                        by_name.entry(record.versioned_name()).or_insert(record);
+                        by_name.entry(record.revisioned_name()).or_insert(record);
                     }
                 }
             }
@@ -727,7 +727,7 @@ impl Repository {
                 missing.insert(format!(
                     "{} (provider {} is not on disk, required by {})",
                     expression,
-                    record.versioned_name(),
+                    record.revisioned_name(),
                     required_by
                 ));
                 continue;
@@ -735,7 +735,7 @@ impl Repository {
             let key = record
                 .hpkg_name
                 .clone()
-                .unwrap_or_else(|| record.versioned_name());
+                .unwrap_or_else(|| record.revisioned_name());
             if !visited.insert(key) {
                 continue;
             }
@@ -744,7 +744,7 @@ impl Repository {
                 queue.push_back((
                     ResolvableExpression::parse(requirement, false),
                     true,
-                    record.versioned_name(),
+                    record.revisioned_name(),
                 ));
             }
         }
@@ -788,7 +788,7 @@ impl Repository {
                 return Some(downloaded);
             }
         }
-        paths.get(&record.versioned_name()).cloned()
+        paths.get(&record.revisioned_name()).cloned()
     }
 
     /// Compute an ordered build plan for the given targets.
@@ -819,7 +819,7 @@ impl Repository {
         progress("reading installed package metadata...");
         let extra = self.present_records_with_progress(&mut progress);
         for record in &extra {
-            available.insert(record.versioned_name());
+            available.insert(record.revisioned_name());
         }
 
         progress(&format!(
@@ -895,8 +895,8 @@ fn collect_hpkg_paths(directory: &Path, paths: &mut BTreeMap<String, PathBuf>) {
         if !name.ends_with(".hpkg") {
             continue;
         }
-        if let Some(versioned) = versioned_name_from_hpkg(&name) {
-            paths.insert(versioned, entry.path());
+        if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
+            paths.insert(revisioned, entry.path());
         }
     }
 }
@@ -909,11 +909,11 @@ fn collect_packages(directory: &Path, available: &mut BTreeSet<String>) {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.ends_with(".hpkg") {
             available.insert(name.clone());
-            if let Some(versioned) = versioned_name_from_hpkg(&name) {
-                available.insert(versioned);
+            if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
+                available.insert(revisioned);
             }
-        } else if let Some(versioned) = name.strip_suffix(".DependencyInfo") {
-            available.insert(versioned.to_string());
+        } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
+            available.insert(revisioned.to_string());
         }
     }
 }
