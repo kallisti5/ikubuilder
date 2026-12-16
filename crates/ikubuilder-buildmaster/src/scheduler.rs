@@ -289,11 +289,18 @@ pub fn register_builder(
         .map(|builder| builder.id);
 
     let id = existing.unwrap_or_else(Uuid::new_v4);
+    let generation = existing
+        .and_then(|id| state.builders.get(&id))
+        .map(|builder| builder.generation.saturating_add(1))
+        .unwrap_or(1)
+        .max(1);
 
     // A re-registered builder is a fresh agent process; it cannot know about
     // a job owned by the previous process. Release any active job assigned to
     // the old process so it can be claimed again instead of keeping the
-    // builder wedged behind a stale current_job.
+    // builder wedged behind a stale current_job. Bumping the generation above
+    // also fences the old process off from heartbeats, claims, uploads and
+    // completions.
     if existing.is_some() {
         let orphaned: Vec<Uuid> = state
             .jobs
@@ -310,7 +317,7 @@ pub fn register_builder(
                 job.state = JobState::Ready;
                 job.updated_at = now;
             }
-            store.discard_staged_artifacts(job_id);
+            store.discard_staged_job_artifacts(job_id);
         }
     }
 
@@ -340,6 +347,7 @@ pub fn register_builder(
             .get(&id)
             .map(|builder| builder.failed_jobs)
             .unwrap_or(0),
+        generation,
     };
     state.builders.insert(id, info.clone());
     update_build_status(state);
@@ -374,7 +382,7 @@ fn release_abandoned_job(
             } else {
                 job.state = JobState::Ready;
             }
-            store.discard_staged_artifacts(job_id);
+            store.discard_staged_artifacts(job_id, job.attempts);
         }
     }
     if let Some(builder) = state.builders.get_mut(&builder_id) {
@@ -393,12 +401,16 @@ pub fn claim(
     state: &mut State,
     store: &Store,
     builder_id: Uuid,
+    builder_generation: u64,
     now: u64,
     max_attempts: u32,
 ) -> ikubuilder_core::Result<Option<BuildJob>> {
     let Some(mut builder) = state.builders.get(&builder_id).cloned() else {
         return Err(ikubuilder_core::Error::msg("unknown builder"));
     };
+    if builder.generation != builder_generation {
+        return Err(ikubuilder_core::Error::msg("stale builder generation"));
+    }
     if builder.state == BuilderState::Lost {
         return Err(ikubuilder_core::Error::msg("builder is marked lost"));
     }
@@ -480,12 +492,18 @@ pub fn heartbeat(
     state: &mut State,
     store: &Store,
     builder_id: Uuid,
+    builder_generation: u64,
     current_job: Option<Uuid>,
     now: u64,
 ) -> ikubuilder_core::Result<bool> {
     let Some(builder) = state.builders.get_mut(&builder_id) else {
         return Err(ikubuilder_core::Error::msg("unknown builder"));
     };
+    if builder.generation != builder_generation {
+        // Tell a stale process to stop instead of letting it interfere with
+        // the currently registered process.
+        return Ok(true);
+    }
     builder.last_seen = now;
     if builder.state == BuilderState::Lost {
         builder.state = BuilderState::Online;
@@ -574,18 +592,28 @@ pub fn complete(
     completion: JobCompletion,
     now: u64,
 ) -> ikubuilder_core::Result<()> {
+    let Some(builder_info) = state.builders.get(&builder_id) else {
+        return Err(ikubuilder_core::Error::msg("unknown builder"));
+    };
+    if builder_info.generation != completion.builder_generation {
+        return Err(ikubuilder_core::Error::msg("stale builder generation"));
+    }
     let job = state
         .jobs
         .get(&job_id)
         .cloned()
         .ok_or_else(|| ikubuilder_core::Error::msg("unknown job"))?;
+    if completion.attempt != job.attempts {
+        return Err(ikubuilder_core::Error::msg("stale job attempt"));
+    }
     if job.assigned_to != Some(builder_id) {
         return Err(ikubuilder_core::Error::msg(
             "job is not assigned to this builder",
         ));
     }
+    let attempt = job.attempts;
     if job.state.is_terminal() {
-        store.discard_staged_artifacts(job_id);
+        store.discard_staged_job_artifacts(job_id);
         return Ok(());
     }
 
@@ -607,7 +635,7 @@ pub fn complete(
                 ));
                 break;
             };
-            let path = match store.staged_artifact_path(job_id, &artifact.hpkg_name) {
+            let path = match store.staged_artifact_path(job_id, attempt, &artifact.hpkg_name) {
                 Ok(path) => path,
                 Err(artifact_error) => {
                     success = false;
@@ -666,7 +694,7 @@ pub fn complete(
     if success {
         for artifact in &job.spec.artifacts {
             if let Err(promote_error) =
-                store.promote_staged_artifact(job_id, &artifact.hpkg_name)
+                store.promote_staged_artifact(job_id, attempt, &artifact.hpkg_name)
             {
                 success = false;
                 error = Some(format!(
@@ -677,7 +705,7 @@ pub fn complete(
             }
         }
     }
-    store.discard_staged_artifacts(job_id);
+    store.discard_staged_job_artifacts(job_id);
 
     if let Some(job) = state.jobs.get_mut(&job_id) {
         job.finished_at = Some(now);
@@ -842,7 +870,7 @@ pub fn expire_leases(
         .map(|builder| builder.id)
         .collect();
 
-    let orphaned: Vec<Uuid> = state
+    let orphaned: Vec<(Uuid, u32)> = state
         .jobs
         .values()
         .filter(|job| {
@@ -854,7 +882,7 @@ pub fn expire_leases(
                     None => true,
                 }
         })
-        .map(|job| job.id)
+        .map(|job| (job.id, job.attempts))
         .collect();
 
     if !orphaned.is_empty() {
@@ -862,7 +890,7 @@ pub fn expire_leases(
     }
 
     let mut failed = Vec::new();
-    for job_id in orphaned {
+    for (job_id, attempt) in orphaned {
         if let Some(job) = state.jobs.get_mut(&job_id) {
             job.assigned_to = None;
             job.started_at = None;
@@ -876,7 +904,7 @@ pub fn expire_leases(
                 job.state = JobState::Ready;
             }
         }
-        store.discard_staged_artifacts(job_id);
+        store.discard_staged_artifacts(job_id, attempt);
     }
     for builder in state.builders.values_mut() {
         if builder.state == BuilderState::Lost {
@@ -1149,6 +1177,10 @@ mod tests {
         .id
     }
 
+    fn builder_generation(state: &State, builder_id: Uuid) -> u64 {
+        state.builders[&builder_id].generation
+    }
+
     #[test]
     fn expired_builder_requeues_assigned_job() {
         let (store, dir) = test_store();
@@ -1208,6 +1240,7 @@ mod tests {
         let (store, dir) = test_store();
         let mut state = State::default();
         let builder_id = register_test_builder(&mut state, &store, 0);
+        let old_generation = builder_generation(&state, builder_id);
 
         let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
         let job_id = job.id;
@@ -1237,11 +1270,142 @@ mod tests {
         .unwrap();
 
         assert_eq!(info.id, builder_id);
+        assert_eq!(info.generation, old_generation + 1);
         assert_eq!(info.current_job, None);
         assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
         assert_eq!(state.jobs[&job_id].state, JobState::Ready);
         assert_eq!(state.jobs[&job_id].assigned_to, None);
         assert_eq!(state.jobs[&job_id].started_at, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_generation_and_attempt_are_fenced() {
+        use ikubuilder_protocol::{ArtifactMeta, JobCompletion};
+
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+        let old_generation = builder_generation(&state, builder_id);
+        let artifact = test_artifact("foo", "1.2", 3, "x86_64");
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 2;
+        job.spec.artifacts = vec![artifact.clone()];
+        state.jobs.insert(job_id, job);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let info = register_builder(
+            &mut state,
+            &store,
+            BuilderRegistration {
+                name: "test-builder".to_string(),
+                hostname: "test-host".to_string(),
+                architecture: "x86_64".to_string(),
+                target_architecture: "x86_64".to_string(),
+                secondary_architectures: Vec::new(),
+                capacity: 1,
+                labels: Vec::new(),
+                token: None,
+            },
+            5,
+        )
+        .unwrap();
+        assert_eq!(info.generation, old_generation + 1);
+        assert_eq!(state.jobs[&job_id].state, JobState::Ready);
+
+        // A stale process is told to stop and cannot claim or heartbeat.
+        let cancel = heartbeat(
+            &mut state,
+            &store,
+            builder_id,
+            old_generation,
+            Some(job_id),
+            6,
+        )
+        .unwrap();
+        assert!(cancel);
+        assert!(
+            claim(&mut state, &store, builder_id, old_generation, 6, 3).is_err()
+        );
+        assert_eq!(state.jobs[&job_id].state, JobState::Ready);
+
+        let claimed = claim(&mut state, &store, builder_id, info.generation, 6, 3)
+            .unwrap()
+            .expect("new generation claims the released job");
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.attempts, 3);
+        assert_eq!(state.jobs[&job_id].assigned_to, Some(builder_id));
+
+        let fixture = dir.join("fixture.hpkg");
+        write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
+        let bytes = std::fs::read(&fixture).unwrap();
+        let sha256 = util::sha256_file(&fixture).unwrap();
+        let size = bytes.len() as u64;
+        store
+            .store_staged_artifact(job_id, 3, &artifact.hpkg_name, &bytes)
+            .unwrap();
+        // An upload from the old attempt has its own staging path.
+        store
+            .store_staged_artifact(job_id, 2, &artifact.hpkg_name, b"stale")
+            .unwrap();
+        assert_ne!(
+            store.staged_artifact_path(job_id, 2, &artifact.hpkg_name).unwrap(),
+            store.staged_artifact_path(job_id, 3, &artifact.hpkg_name).unwrap()
+        );
+
+        let completion = |builder_generation: u64, attempt: u32| JobCompletion {
+            builder_id,
+            success: true,
+            error: None,
+            artifacts: vec![ArtifactMeta {
+                hpkg_name: artifact.hpkg_name.clone(),
+                sha256: sha256.clone(),
+                size,
+            }],
+            duration_secs: 1,
+            builder_generation,
+            attempt,
+        };
+
+        // Old process cannot complete with the stale generation.
+        assert!(complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            completion(old_generation, 3),
+            10,
+        )
+        .is_err());
+        // Current generation cannot complete a stale attempt.
+        assert!(complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            completion(info.generation, 2),
+            10,
+        )
+        .is_err());
+        assert_eq!(state.jobs[&job_id].state, JobState::Assigned);
+
+        complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            completion(info.generation, 3),
+            10,
+        )
+        .unwrap();
+        assert_eq!(state.jobs[&job_id].state, JobState::Succeeded);
+        assert!(store.artifact_path(&artifact.hpkg_name).unwrap().is_file());
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1261,7 +1425,16 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(job_id);
 
-        let cancel = heartbeat(&mut state, &store, builder_id, Some(job_id), 10).unwrap();
+        let generation = builder_generation(&state, builder_id);
+        let cancel = heartbeat(
+            &mut state,
+            &store,
+            builder_id,
+            generation,
+            Some(job_id),
+            10,
+        )
+        .unwrap();
         assert!(!cancel);
         assert_eq!(state.builders[&builder_id].current_job, None);
         assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
@@ -1284,7 +1457,8 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(job_id);
 
-        let cancel = heartbeat(&mut state, &store, builder_id, None, 10).unwrap();
+        let generation = builder_generation(&state, builder_id);
+        let cancel = heartbeat(&mut state, &store, builder_id, generation, None, 10).unwrap();
         assert!(!cancel);
         assert_eq!(state.builders[&builder_id].current_job, None);
         assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
@@ -1311,7 +1485,8 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(old_job_id);
 
-        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
+        let generation = builder_generation(&state, builder_id);
+        let claimed = claim(&mut state, &store, builder_id, generation, 10, 3).unwrap();
         assert_eq!(claimed.unwrap().id, new_job_id);
         assert_eq!(state.builders[&builder_id].current_job, Some(new_job_id));
         assert_eq!(state.jobs[&new_job_id].state, JobState::Assigned);
@@ -1336,7 +1511,8 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(job_id);
 
-        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
+        let generation = builder_generation(&state, builder_id);
+        let claimed = claim(&mut state, &store, builder_id, generation, 10, 3).unwrap();
         assert_eq!(claimed.unwrap().id, job_id);
         assert_eq!(state.jobs[&job_id].state, JobState::Assigned);
         assert_eq!(state.jobs[&job_id].attempts, 2);
@@ -1364,7 +1540,8 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(job_id);
 
-        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
+        let generation = builder_generation(&state, builder_id);
+        let claimed = claim(&mut state, &store, builder_id, generation, 10, 3).unwrap();
         assert!(claimed.is_none());
         assert_eq!(state.jobs[&job_id].state, JobState::Failed);
         assert_eq!(state.jobs[&dependent_id].state, JobState::Lost);
@@ -1386,6 +1563,7 @@ mod tests {
         let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
         let job_id = job.id;
         job.assigned_to = Some(builder_id);
+        job.attempts = 1;
         job.spec.artifacts = vec![artifact.clone()];
         state.jobs.insert(job_id, job);
         let builder = state.builders.get_mut(&builder_id).unwrap();
@@ -1397,8 +1575,9 @@ mod tests {
         let bytes = std::fs::read(&fixture).unwrap();
         let sha256 = util::sha256_file(&fixture).unwrap();
         let size = bytes.len() as u64;
+        let generation = builder_generation(&state, builder_id);
         store
-            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .store_staged_artifact(job_id, 1, &artifact.hpkg_name, &bytes)
             .unwrap();
 
         complete(
@@ -1416,6 +1595,8 @@ mod tests {
                     size,
                 }],
                 duration_secs: 1,
+                builder_generation: generation,
+                attempt: 1,
             },
             10,
         )
@@ -1441,6 +1622,7 @@ mod tests {
         let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
         let job_id = job.id;
         job.assigned_to = Some(builder_id);
+        job.attempts = 1;
         job.spec.artifacts = vec![artifact.clone()];
         state.jobs.insert(job_id, job);
         let builder = state.builders.get_mut(&builder_id).unwrap();
@@ -1450,8 +1632,9 @@ mod tests {
         let fixture = dir.join("fixture.hpkg");
         write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
         let bytes = std::fs::read(&fixture).unwrap();
+        let generation = builder_generation(&state, builder_id);
         store
-            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .store_staged_artifact(job_id, 1, &artifact.hpkg_name, &bytes)
             .unwrap();
 
         complete(
@@ -1465,6 +1648,8 @@ mod tests {
                 error: None,
                 artifacts: Vec::new(),
                 duration_secs: 1,
+                builder_generation: generation,
+                attempt: 1,
             },
             10,
         )
@@ -1495,6 +1680,7 @@ mod tests {
         let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
         let job_id = job.id;
         job.assigned_to = Some(builder_id);
+        job.attempts = 1;
         job.spec.artifacts = vec![artifact.clone()];
         state.jobs.insert(job_id, job);
         let builder = state.builders.get_mut(&builder_id).unwrap();
@@ -1507,8 +1693,9 @@ mod tests {
         write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
         let bytes = std::fs::read(&fixture).unwrap();
         let size = bytes.len() as u64;
+        let generation = builder_generation(&state, builder_id);
         store
-            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .store_staged_artifact(job_id, 1, &artifact.hpkg_name, &bytes)
             .unwrap();
 
         complete(
@@ -1526,6 +1713,8 @@ mod tests {
                     size,
                 }],
                 duration_secs: 1,
+                builder_generation: generation,
+                attempt: 1,
             },
             10,
         )
@@ -1545,6 +1734,7 @@ mod tests {
         let artifact2 = test_artifact("bar", "1.2", 3, "x86_64");
         let mut job2 = job2;
         job2.assigned_to = Some(builder_id);
+        job2.attempts = 1;
         job2.spec.artifacts = vec![artifact2.clone()];
         state.jobs.insert(job2_id, job2);
         let builder = state.builders.get_mut(&builder_id).unwrap();
@@ -1555,8 +1745,9 @@ mod tests {
         let garbage_path = dir.join("garbage.hpkg");
         std::fs::write(&garbage_path, garbage).unwrap();
         let garbage_sha = util::sha256_file(&garbage_path).unwrap();
+        let generation = builder_generation(&state, builder_id);
         store
-            .store_staged_artifact(job2_id, &artifact2.hpkg_name, garbage)
+            .store_staged_artifact(job2_id, 1, &artifact2.hpkg_name, garbage)
             .unwrap();
 
         complete(
@@ -1574,6 +1765,8 @@ mod tests {
                     size: garbage.len() as u64,
                 }],
                 duration_secs: 1,
+                builder_generation: generation,
+                attempt: 1,
             },
             11,
         )

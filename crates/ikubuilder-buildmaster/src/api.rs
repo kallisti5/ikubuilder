@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use serde::Deserialize;
 use ikubuilder_core::repository::Repository;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
@@ -187,6 +188,7 @@ async fn heartbeat(
         &mut state,
         &app.store,
         id,
+        heartbeat.builder_generation,
         heartbeat.current_job,
         util::now_secs(),
     )?;
@@ -204,6 +206,7 @@ async fn claim(
         &mut state,
         &app.store,
         request.builder_id,
+        request.builder_generation,
         util::now_secs(),
         app.max_attempts,
     )?;
@@ -253,16 +256,36 @@ async fn get_package(
         .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct JobActorQuery {
+    builder_id: Uuid,
+    builder_generation: u64,
+    attempt: u32,
+}
+
 async fn upload_artifact(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path((id, name)): Path<(Uuid, String)>,
+    Query(actor): Query<JobActorQuery>,
     body: Bytes,
 ) -> Result<Json<ArtifactMeta>, ApiFailure> {
     authorize(&app, &headers, None)?;
 
-    let artifact = {
+    let (artifact, attempt) = {
         let state = app.state.read().await;
+        let builder = state.builders.get(&actor.builder_id).ok_or_else(|| {
+            ApiFailure::new(
+                StatusCode::CONFLICT,
+                format!("unknown builder {}", actor.builder_id),
+            )
+        })?;
+        if builder.generation != actor.builder_generation {
+            return Err(ApiFailure::new(
+                StatusCode::CONFLICT,
+                "stale builder generation",
+            ));
+        }
         let job = state.jobs.get(&id).ok_or_else(|| {
             ApiFailure::new(
                 StatusCode::NOT_FOUND,
@@ -275,7 +298,17 @@ async fn upload_artifact(
                 id
             )));
         }
-        job.spec
+        if job.assigned_to != Some(actor.builder_id) {
+            return Err(ApiFailure::new(
+                StatusCode::CONFLICT,
+                "job is not assigned to this builder",
+            ));
+        }
+        if job.attempts != actor.attempt {
+            return Err(ApiFailure::new(StatusCode::CONFLICT, "stale job attempt"));
+        }
+        let artifact = job
+            .spec
             .artifacts
             .iter()
             .find(|artifact| artifact.hpkg_name == name)
@@ -285,10 +318,13 @@ async fn upload_artifact(
                     "artifact {} is not expected for job {}",
                     name, id
                 ))
-            })?
+            })?;
+        (artifact, job.attempts)
     };
 
-    let path = app.store.store_staged_artifact(id, &name, &body)?;
+    let path = app
+        .store
+        .store_staged_artifact(id, attempt, &name, &body)?;
     let validation_path = path.clone();
     let checked = tokio::task::spawn_blocking(move || -> Result<(String, u64), String> {
         crate::artifact::validate_hpkg(&validation_path, &artifact)
@@ -308,7 +344,7 @@ async fn upload_artifact(
             size,
         })),
         Err(error) => {
-            app.store.discard_staged_artifact(id, &name)?;
+            app.store.discard_staged_artifact(id, attempt, &name)?;
             Err(ApiFailure::bad_request(error))
         }
     }

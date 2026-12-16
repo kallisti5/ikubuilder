@@ -79,13 +79,19 @@ pub fn run(args: AgentConfig) -> Result<()> {
         )
         .context("registering with buildmaster")?;
     tracing::info!(
-        "registered as {} ({}) with {}",
+        "registered as {} ({}, generation {}) with {}",
         info.name,
         info.id,
+        info.generation,
         args.server
     );
 
-    let heartbeat = HeartbeatMonitor::start(client.clone(), info.id, Duration::from_secs(20));
+    let heartbeat = HeartbeatMonitor::start(
+        client.clone(),
+        info.id,
+        info.generation,
+        Duration::from_secs(20),
+    );
 
     loop {
         if heartbeat.is_cancelled() {
@@ -98,6 +104,7 @@ pub fn run(args: AgentConfig) -> Result<()> {
             &ClaimRequest {
                 builder_id: info.id,
                 labels: args.labels.clone(),
+                builder_generation: info.generation,
             },
         );
         let job = match claim {
@@ -123,7 +130,15 @@ pub fn run(args: AgentConfig) -> Result<()> {
             job.spec.target_architecture
         );
         heartbeat.set_job(Some(job.id));
-        if let Err(error) = execute_job(&client, &job, &config, &platform, &args, info.id) {
+        if let Err(error) = execute_job(
+            &client,
+            &job,
+            &config,
+            &platform,
+            &args,
+            info.id,
+            info.generation,
+        ) {
             tracing::error!("job {} failed to run: {:#}", job.spec.port_id, error);
         }
         heartbeat.set_job(None);
@@ -202,6 +217,7 @@ fn execute_job(
     platform: &Platform,
     args: &AgentConfig,
     builder_id: Uuid,
+    builder_generation: u64,
 ) -> Result<()> {
     let mut log = LogForwarder::new(client.clone(), job.id);
     log.push(&format!(
@@ -215,7 +231,14 @@ fn execute_job(
     match result {
         Ok(outputs) => {
             log.push("build succeeded; uploading packages");
-            let artifacts = match upload_artifacts(client, job, &outputs, &mut log) {
+            let artifacts = match upload_artifacts(
+                client,
+                job,
+                &outputs,
+                builder_id,
+                builder_generation,
+                &mut log,
+            ) {
                 Ok(artifacts) => artifacts,
                 Err(error) => {
                     log.push(&format!("upload failed: {:#}", error));
@@ -224,6 +247,7 @@ fn execute_job(
                         client,
                         job,
                         builder_id,
+                        builder_generation,
                         false,
                         Some(format!("upload failed: {:#}", error)),
                         Vec::new(),
@@ -237,6 +261,7 @@ fn execute_job(
                 client,
                 job,
                 builder_id,
+                builder_generation,
                 true,
                 None,
                 artifacts,
@@ -251,6 +276,7 @@ fn execute_job(
                 client,
                 job,
                 builder_id,
+                builder_generation,
                 false,
                 Some(format!("{:#}", error)),
                 Vec::new(),
@@ -404,6 +430,8 @@ fn upload_artifacts(
     client: &Client,
     job: &BuildJob,
     outputs: &[PathBuf],
+    builder_id: Uuid,
+    builder_generation: u64,
     log: &mut LogForwarder,
 ) -> Result<Vec<ArtifactMeta>> {
     let mut metas = Vec::new();
@@ -415,7 +443,10 @@ fn upload_artifacts(
         log.push(&format!("uploading {}", name));
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let meta: ArtifactMeta = client.put_bytes(
-            &format!("/api/v1/jobs/{}/artifacts/{}", job.id, name),
+            &format!(
+                "/api/v1/jobs/{}/artifacts/{}?builder_id={}&builder_generation={}&attempt={}",
+                job.id, name, builder_id, builder_generation, job.attempts
+            ),
             &bytes,
         )?;
         metas.push(meta);
@@ -423,10 +454,12 @@ fn upload_artifacts(
     Ok(metas)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_job(
     client: &Client,
     job: &BuildJob,
     builder_id: Uuid,
+    builder_generation: u64,
     success: bool,
     error: Option<String>,
     artifacts: Vec<ArtifactMeta>,
@@ -438,6 +471,8 @@ fn complete_job(
         error,
         artifacts,
         duration_secs,
+        builder_generation,
+        attempt: job.attempts,
     };
     const ATTEMPTS: u32 = 5;
     let mut attempt = 1;
@@ -518,7 +553,7 @@ struct HeartbeatMonitor {
 }
 
 impl HeartbeatMonitor {
-    fn start(client: Client, builder_id: Uuid, interval: Duration) -> Self {
+    fn start(client: Client, builder_id: Uuid, builder_generation: u64, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let current_job = Arc::new(Mutex::new(None));
@@ -535,6 +570,7 @@ impl HeartbeatMonitor {
                 let job = *thread_job.lock().unwrap();
                 let heartbeat = Heartbeat {
                     builder_id,
+                    builder_generation,
                     current_job: job,
                 };
                 match client.post_json::<_, HeartbeatResponse>(

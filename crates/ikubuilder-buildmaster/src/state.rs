@@ -188,21 +188,27 @@ impl Store {
     pub fn staged_artifact_path(
         &self,
         job_id: Uuid,
+        attempt: u32,
         name: &str,
     ) -> ikubuilder_core::Result<PathBuf> {
         validate_artifact_name(name)?;
-        Ok(self.staging_dir.join(job_id.to_string()).join(name))
+        Ok(self
+            .staging_dir
+            .join(job_id.to_string())
+            .join(attempt.to_string())
+            .join(name))
     }
 
-    /// Store an upload in the job's staging area. Staged artifacts are not
-    /// served or considered available until the job completes successfully.
+    /// Store an upload in the job attempt's staging area. Staged artifacts are
+    /// not served or considered available until the job completes successfully.
     pub fn store_staged_artifact(
         &self,
         job_id: Uuid,
+        attempt: u32,
         name: &str,
         bytes: &[u8],
     ) -> ikubuilder_core::Result<PathBuf> {
-        let path = self.staged_artifact_path(job_id, name)?;
+        let path = self.staged_artifact_path(job_id, attempt, name)?;
         util::write_atomic(&path, bytes)?;
         Ok(path)
     }
@@ -210,9 +216,10 @@ impl Store {
     pub fn discard_staged_artifact(
         &self,
         job_id: Uuid,
+        attempt: u32,
         name: &str,
     ) -> ikubuilder_core::Result<()> {
-        let path = self.staged_artifact_path(job_id, name)?;
+        let path = self.staged_artifact_path(job_id, attempt, name)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -220,7 +227,16 @@ impl Store {
         }
     }
 
-    pub fn discard_staged_artifacts(&self, job_id: Uuid) {
+    pub fn discard_staged_artifacts(&self, job_id: Uuid, attempt: u32) {
+        let job_dir = self.staging_dir.join(job_id.to_string());
+        let _ = fs::remove_dir_all(job_dir.join(attempt.to_string()));
+        // Remove the per-job directory once no attempt directories remain.
+        let _ = fs::remove_dir(&job_dir);
+    }
+
+    /// Discard every staged attempt for a job (used when a builder is
+    /// re-registered and any old attempt has been invalidated).
+    pub fn discard_staged_job_artifacts(&self, job_id: Uuid) {
         let path = self.staging_dir.join(job_id.to_string());
         let _ = fs::remove_dir_all(path);
     }
@@ -229,9 +245,10 @@ impl Store {
     pub fn promote_staged_artifact(
         &self,
         job_id: Uuid,
+        attempt: u32,
         name: &str,
     ) -> ikubuilder_core::Result<PathBuf> {
-        let source = self.staged_artifact_path(job_id, name)?;
+        let source = self.staged_artifact_path(job_id, attempt, name)?;
         let target = self.artifact_path(name)?;
         if !source.is_file() {
             return Err(ikubuilder_core::Error::msg(format!(

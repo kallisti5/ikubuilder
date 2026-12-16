@@ -51,6 +51,11 @@ pub struct BuilderInfo {
     pub current_job: Option<Uuid>,
     pub completed_jobs: u64,
     pub failed_jobs: u64,
+    /// Incremented on every registration. Requests from an older generation
+    /// are fenced off so a stale agent process cannot interfere with the
+    /// current one.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +192,8 @@ pub struct ClaimRequest {
     pub builder_id: Uuid,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub builder_generation: u64,
 }
 
 /// Claim response. `job` is `None` if there is no work available.
@@ -200,6 +207,8 @@ pub struct ClaimResponse {
 pub struct Heartbeat {
     pub builder_id: Uuid,
     pub current_job: Option<Uuid>,
+    #[serde(default)]
+    pub builder_generation: u64,
 }
 
 /// Heartbeat response, allowing the server to ask a builder to cancel.
@@ -233,6 +242,12 @@ pub struct JobCompletion {
     #[serde(default)]
     pub artifacts: Vec<ArtifactMeta>,
     pub duration_secs: u64,
+    #[serde(default)]
+    pub builder_generation: u64,
+    /// Job attempt the completion applies to. Prevents a stale builder
+    /// attempt from completing a newer assignment of the same job.
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 /// A request to enqueue work.
