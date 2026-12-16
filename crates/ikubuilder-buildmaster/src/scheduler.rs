@@ -627,34 +627,50 @@ pub fn expire_leases(
         .map(|builder| builder.id)
         .collect();
 
-    if stale.is_empty() {
-        return Ok(false);
-    }
-
     let stale_set: BTreeSet<Uuid> = stale.iter().copied().collect();
+    let mut changed = !stale_set.is_empty();
     for builder in state.builders.values_mut() {
         if stale_set.contains(&builder.id) {
             builder.state = BuilderState::Lost;
+            builder.current_job = None;
         }
     }
+
+    // Include jobs owned by builders that were already marked lost (for
+    // example by persisted state from an earlier run) as well as stale and
+    // missing builders. Otherwise an already-lost builder's job would never be
+    // requeued because it is no longer in the stale set.
+    let lost_builders: BTreeSet<Uuid> = state
+        .builders
+        .values()
+        .filter(|builder| builder.state == BuilderState::Lost)
+        .map(|builder| builder.id)
+        .collect();
 
     let orphaned: Vec<Uuid> = state
         .jobs
         .values()
         .filter(|job| {
             job.state.is_active()
-                && job
-                    .assigned_to
-                    .map(|id| stale_set.contains(&id))
-                    .unwrap_or(true)
+                && match job.assigned_to {
+                    Some(id) => {
+                        !state.builders.contains_key(&id) || lost_builders.contains(&id)
+                    }
+                    None => true,
+                }
         })
         .map(|job| job.id)
         .collect();
+
+    if !orphaned.is_empty() {
+        changed = true;
+    }
 
     let mut failed = Vec::new();
     for job_id in orphaned {
         if let Some(job) = state.jobs.get_mut(&job_id) {
             job.assigned_to = None;
+            job.started_at = None;
             job.updated_at = now;
             if job.attempts >= max_attempts {
                 job.state = JobState::Failed;
@@ -667,9 +683,12 @@ pub fn expire_leases(
         }
     }
     for builder in state.builders.values_mut() {
-        if stale_set.contains(&builder.id) {
+        if builder.state == BuilderState::Lost {
             builder.current_job = None;
         }
+    }
+    if !changed {
+        return Ok(false);
     }
     for job_id in failed {
         propagate_lost(state, &job_id, now);
@@ -782,5 +801,112 @@ mod tests {
 
         finish_runs(&mut state, 1);
         assert_eq!(state.processed_revision, None);
+    }
+
+    fn test_store() -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-test-{}",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&dir).expect("open test store");
+        (store, dir)
+    }
+
+    fn register_test_builder(state: &mut State, store: &Store, now: u64) -> Uuid {
+        register_builder(
+            state,
+            store,
+            BuilderRegistration {
+                name: "test-builder".to_string(),
+                hostname: "test-host".to_string(),
+                architecture: "x86_64".to_string(),
+                target_architecture: "x86_64".to_string(),
+                secondary_architectures: Vec::new(),
+                capacity: 1,
+                labels: Vec::new(),
+                token: None,
+            },
+            now,
+        )
+        .expect("register builder")
+        .id
+    }
+
+    #[test]
+    fn expired_builder_requeues_assigned_job() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 1;
+        job.started_at = Some(0);
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let changed = expire_leases(&mut state, &store, 100, 10, 3).unwrap();
+        assert!(changed);
+        assert_eq!(state.builders[&builder_id].state, BuilderState::Lost);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+        assert_eq!(state.jobs[&job_id].state, JobState::Ready);
+        assert_eq!(state.jobs[&job_id].assigned_to, None);
+        assert_eq!(state.jobs[&job_id].started_at, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn job_owned_by_already_lost_builder_is_requeued() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 1;
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Lost;
+        builder.current_job = Some(job_id);
+
+        // Not stale by timeout, but the owner is already marked lost.
+        let changed = expire_leases(&mut state, &store, 0, 1000, 3).unwrap();
+        assert!(changed);
+        assert_eq!(state.jobs[&job_id].state, JobState::Ready);
+        assert_eq!(state.jobs[&job_id].assigned_to, None);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lost_builder_exceeding_attempts_fails_job_and_dependents() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 3;
+        state.jobs.insert(job_id, job);
+
+        let dependent = make_job("bar", JobState::Blocked, &["foo-1.0"], &["bar-1.0"]);
+        let dependent_id = dependent.id;
+        state.jobs.insert(dependent_id, dependent);
+
+        let changed = expire_leases(&mut state, &store, 100, 10, 3).unwrap();
+        assert!(changed);
+        assert_eq!(state.jobs[&job_id].state, JobState::Failed);
+        assert_eq!(state.jobs[&dependent_id].state, JobState::Lost);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

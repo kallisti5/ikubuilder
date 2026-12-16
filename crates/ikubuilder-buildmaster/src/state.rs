@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use ikubuilder_core::dependency::versioned_name_from_hpkg;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
-    BuildJob, BuildRun, BuilderInfo, BuilderState, JobCounts, JobState, ServerStatus,
+    BuildJob, BuildRun, BuilderInfo, JobCounts, JobState, ServerStatus,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -105,21 +105,6 @@ impl State {
             builders,
             jobs,
         }
-    }
-
-    /// Mark builders that have not sent a heartbeat recently as offline.
-    pub fn expire_builders(&mut self, now: u64, timeout: u64) -> bool {
-        let mut changed = false;
-        for builder in self.builders.values_mut() {
-            if builder.state != BuilderState::Lost
-                && now.saturating_sub(builder.last_seen) > timeout
-            {
-                builder.state = BuilderState::Lost;
-                builder.current_job = None;
-                changed = true;
-            }
-        }
-        changed
     }
 }
 

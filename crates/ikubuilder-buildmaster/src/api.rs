@@ -349,7 +349,6 @@ pub fn spawn_lease_ticker(
             interval.tick().await;
             let now = util::now_secs();
             let mut state = app.state.write().await;
-            let expired = state.expire_builders(now, heartbeat_timeout);
             let requeued = scheduler::expire_leases(
                 &mut state,
                 &app.store,
@@ -359,9 +358,6 @@ pub fn spawn_lease_ticker(
             );
             match requeued {
                 Ok(true) => tracing::warn!("requeued jobs from lost builders"),
-                Ok(false) if expired => {
-                    let _ = app.store.save(&state);
-                }
                 Ok(false) => {}
                 Err(error) => tracing::error!("lease expiry failed: {}", error),
             }
