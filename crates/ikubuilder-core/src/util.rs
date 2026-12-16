@@ -4,10 +4,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{Context, Error, Result};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Read a UTF-8 file with path context.
 pub fn read_to_string(path: impl AsRef<Path>) -> Result<String> {
@@ -15,30 +18,63 @@ pub fn read_to_string(path: impl AsRef<Path>) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
-/// Write a file atomically by writing a sibling temporary file and renaming it.
+/// Write a file atomically by writing a unique sibling temporary file and
+/// renaming it. The temporary name includes the process id and a per-process
+/// atomic counter so concurrent writers targeting the same path cannot clobber
+/// each other's staging file.
 pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating directory {}", parent.display()))?;
 
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-    ));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::msg(format!("path {} has no file name", path.display())))?;
+
+    let (tmp, mut file) = loop {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
+        let tmp = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(Error::Io(error))
+                    .with_context(|| format!("creating temporary file {}", tmp.display()));
+            }
+        }
+    };
+
+    if let Err(error) = file
+        .write_all(contents.as_ref())
+        .with_context(|| format!("writing {}", tmp.display()))
     {
-        let mut file = fs::File::create(&tmp)
-            .with_context(|| format!("creating temporary file {}", tmp.display()))?;
-        file.write_all(contents.as_ref())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+    if let Err(error) = file
+        .sync_all()
+        .with_context(|| format!("syncing {}", tmp.display()))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -216,4 +252,41 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn write_atomic_concurrent_writers_do_not_corrupt_or_leave_temps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let payloads: Vec<String> = (0..8)
+            .map(|index| format!("writer-{}-", index).repeat(512))
+            .collect();
+        let barrier = Barrier::new(payloads.len());
+
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20 {
+                        write_atomic(path, payload.as_bytes()).expect("write atomic");
+                    }
+                });
+            }
+        });
+
+        let final_contents = fs::read_to_string(&path).expect("read result");
+        assert!(payloads.iter().any(|payload| payload == &final_contents));
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .expect("read temp dir")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_string()]);
+    }
 }
