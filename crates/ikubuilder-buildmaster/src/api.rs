@@ -309,6 +309,25 @@ async fn enqueue(
     .await??;
 
     if targets.is_empty() {
+        if request.mode == ikubuilder_protocol::EnqueueMode::Changed {
+            // Non-port file changes (docs, metadata, ...) still advance the
+            // processed baseline; otherwise every later enqueue would redo the
+            // same diff.
+            let mut state = app.state.write().await;
+            let mut response = scheduler::apply_plan(
+                &mut state,
+                &app.store,
+                Vec::new(),
+                &request,
+                &app.repository,
+                util::now_secs(),
+            )?;
+            response.skipped.push(ikubuilder_protocol::SkippedPort {
+                port: "<none>".to_string(),
+                reason: "no matching ports to build".to_string(),
+            });
+            return Ok(Json(response));
+        }
         return Ok(Json(EnqueueResponse {
             run_id: Uuid::new_v4(),
             jobs: 0,

@@ -208,18 +208,34 @@ pub fn apply_plan(
         state.jobs.insert(job.id, job);
     }
 
-    let effective_revision = request.revision.clone().or_else(|| {
+    let effective_revision = if request.mode == EnqueueMode::Changed {
         if state.ports_tree_head.is_empty() {
-            None
+            request.revision.clone()
         } else {
             Some(state.ports_tree_head.clone())
         }
-    });
+    } else {
+        request.revision.clone().or_else(|| {
+            if state.ports_tree_head.is_empty() {
+                None
+            } else {
+                Some(state.ports_tree_head.clone())
+            }
+        })
+    };
+    let sequence = state
+        .runs
+        .values()
+        .map(|run| run.sequence)
+        .max()
+        .unwrap_or(0)
+        + 1;
 
     let mut run = BuildRun {
         id: run_id,
         mode: request.mode,
         created_at: now,
+        sequence,
         finished_at: None,
         revision: effective_revision.clone(),
         job_ids: job_ids.clone(),
@@ -235,11 +251,7 @@ pub fn apply_plan(
     state.runs.insert(run_id, run);
 
     recompute_ready(state, now);
-    state.build_status = if job_ids.is_empty() {
-        "idle".to_string()
-    } else {
-        "queued".to_string()
-    };
+    update_build_status(state);
     store.save(state)?;
 
     Ok(EnqueueResponse {
@@ -571,7 +583,6 @@ fn finish_runs(state: &mut State, now: u64) {
         .map(|job| job.id)
         .collect();
 
-    let mut processed_revision = None;
     for run in state.runs.values_mut() {
         if run.finished_at.is_none()
             && !run.job_ids.is_empty()
@@ -579,18 +590,23 @@ fn finish_runs(state: &mut State, now: u64) {
         {
             run.finished_at = Some(now);
         }
-
-        if run.mode == EnqueueMode::Changed
-            && run.finished_at.is_some()
-            && run.job_ids.iter().all(|id| succeeded.contains(id))
-        {
-            if let Some(revision) = &run.revision {
-                processed_revision = Some(revision.clone());
-            }
-        }
     }
-    if let Some(revision) = processed_revision {
-        state.processed_revision = Some(revision);
+
+    // Pick the newest successful changed run rather than iterating old runs
+    // in UUID order. Older completed runs must never overwrite a revision that
+    // was already processed by a newer run.
+    let latest = state
+        .runs
+        .values()
+        .filter(|run| {
+            run.mode == EnqueueMode::Changed
+                && run.finished_at.is_some()
+                && run.job_ids.iter().all(|id| succeeded.contains(id))
+        })
+        .max_by_key(|run| (run.sequence, run.created_at, run.id));
+
+    if let Some(revision) = latest.and_then(|run| run.revision.as_ref()) {
+        state.processed_revision = Some(revision.clone());
     }
 }
 
@@ -772,6 +788,7 @@ mod tests {
             id: Uuid::new_v4(),
             mode: EnqueueMode::Changed,
             created_at: 0,
+            sequence: 1,
             finished_at: None,
             revision: Some("abc123".to_string()),
             job_ids: vec![job_id],
@@ -793,6 +810,7 @@ mod tests {
             id: Uuid::new_v4(),
             mode: EnqueueMode::Changed,
             created_at: 0,
+            sequence: 1,
             finished_at: None,
             revision: Some("def456".to_string()),
             job_ids: vec![job_id],
@@ -801,6 +819,83 @@ mod tests {
 
         finish_runs(&mut state, 1);
         assert_eq!(state.processed_revision, None);
+    }
+
+    #[test]
+    fn processed_revision_uses_newest_successful_changed_run() {
+        let mut state = State::default();
+
+        let old_job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
+        let old_job_id = old_job.id;
+        state.jobs.insert(old_job_id, old_job);
+        let new_job = make_job("bar", JobState::Succeeded, &[], &["bar-1.0"]);
+        let new_job_id = new_job.id;
+        state.jobs.insert(new_job_id, new_job);
+
+        let old_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            sequence: 1,
+            finished_at: Some(1),
+            revision: Some("old-rev".to_string()),
+            job_ids: vec![old_job_id],
+        };
+        let new_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            sequence: 2,
+            finished_at: Some(2),
+            revision: Some("new-rev".to_string()),
+            job_ids: vec![new_job_id],
+        };
+        state.runs.insert(old_run.id, old_run);
+        state.runs.insert(new_run.id, new_run);
+
+        finish_runs(&mut state, 3);
+        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+
+        // A later completion of an older run must not move the baseline back.
+        finish_runs(&mut state, 4);
+        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+    }
+
+    #[test]
+    fn older_run_finishing_later_does_not_regress_processed_revision() {
+        let mut state = State::default();
+
+        let old_job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
+        let old_job_id = old_job.id;
+        state.jobs.insert(old_job_id, old_job);
+        let new_job = make_job("bar", JobState::Succeeded, &[], &["bar-1.0"]);
+        let new_job_id = new_job.id;
+        state.jobs.insert(new_job_id, new_job);
+
+        let old_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            sequence: 1,
+            finished_at: None,
+            revision: Some("old-rev".to_string()),
+            job_ids: vec![old_job_id],
+        };
+        let new_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 1,
+            sequence: 2,
+            finished_at: Some(2),
+            revision: Some("new-rev".to_string()),
+            job_ids: vec![new_job_id],
+        };
+        state.runs.insert(old_run.id, old_run);
+        state.runs.insert(new_run.id, new_run);
+        state.processed_revision = Some("new-rev".to_string());
+
+        finish_runs(&mut state, 3);
+        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
     }
 
     fn test_store() -> (Store, std::path::PathBuf) {

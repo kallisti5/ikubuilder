@@ -327,6 +327,10 @@ pub struct BuildRun {
     pub id: Uuid,
     pub mode: EnqueueMode,
     pub created_at: u64,
+    /// Monotonic enqueue order within this buildmaster instance. Used to pick
+    /// the newest successful `changed` run without relying on UUID ordering.
+    #[serde(default)]
+    pub sequence: u64,
     pub finished_at: Option<u64>,
     pub revision: Option<String>,
     pub job_ids: Vec<Uuid>,
