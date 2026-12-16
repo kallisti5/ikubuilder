@@ -289,6 +289,30 @@ pub fn register_builder(
         .map(|builder| builder.id);
 
     let id = existing.unwrap_or_else(Uuid::new_v4);
+
+    // A re-registered builder is a fresh agent process; it cannot know about
+    // a job owned by the previous process. Release any active job assigned to
+    // the old process so it can be claimed again instead of keeping the
+    // builder wedged behind a stale current_job.
+    if existing.is_some() {
+        let orphaned: Vec<Uuid> = state
+            .jobs
+            .values()
+            .filter(|job| {
+                job.state.is_active() && job.assigned_to == Some(id)
+            })
+            .map(|job| job.id)
+            .collect();
+        for job_id in orphaned {
+            if let Some(job) = state.jobs.get_mut(&job_id) {
+                job.assigned_to = None;
+                job.started_at = None;
+                job.state = JobState::Ready;
+                job.updated_at = now;
+            }
+        }
+    }
+
     let info = BuilderInfo {
         id,
         name: registration.name,
@@ -304,10 +328,7 @@ pub fn register_builder(
             .unwrap_or(now),
         last_seen: now,
         state: BuilderState::Online,
-        current_job: state
-            .builders
-            .get(&id)
-            .and_then(|builder| builder.current_job),
+        current_job: None,
         completed_jobs: state
             .builders
             .get(&id)
@@ -320,6 +341,7 @@ pub fn register_builder(
             .unwrap_or(0),
     };
     state.builders.insert(id, info.clone());
+    update_build_status(state);
     store.save(state)?;
     Ok(info)
 }
@@ -331,14 +353,26 @@ pub fn claim(
     builder_id: Uuid,
     now: u64,
 ) -> ikubuilder_core::Result<Option<BuildJob>> {
-    let Some(builder) = state.builders.get(&builder_id).cloned() else {
+    let Some(mut builder) = state.builders.get(&builder_id).cloned() else {
         return Err(ikubuilder_core::Error::msg("unknown builder"));
     };
     if builder.state == BuilderState::Lost {
         return Err(ikubuilder_core::Error::msg("builder is marked lost"));
     }
-    if builder.current_job.is_some() {
-        return Ok(None);
+    if let Some(current_job) = builder.current_job {
+        let still_active = state.jobs.get(&current_job).is_some_and(|job| {
+            job.state.is_active() && job.assigned_to == Some(builder_id)
+        });
+        if still_active {
+            return Ok(None);
+        }
+        if let Some(stored) = state.builders.get_mut(&builder_id) {
+            stored.current_job = None;
+            if stored.state == BuilderState::Busy {
+                stored.state = BuilderState::Online;
+            }
+        }
+        builder.current_job = None;
     }
 
     let mut candidates: Vec<&BuildJob> = state
@@ -394,9 +428,9 @@ pub fn heartbeat(
     }
 
     let mut cancel = false;
-    if let Some(job_id) = current_job {
-        match state.jobs.get_mut(&job_id) {
-            Some(job) if job.assigned_to == Some(builder_id) => {
+    match current_job {
+        Some(job_id) => match state.jobs.get_mut(&job_id) {
+            Some(job) if job.assigned_to == Some(builder_id) && job.state.is_active() => {
                 job.updated_at = now;
                 if job.state == JobState::Assigned {
                     job.state = JobState::Running;
@@ -405,7 +439,42 @@ pub fn heartbeat(
                 builder.state = BuilderState::Busy;
                 builder.current_job = Some(job_id);
             }
-            _ => cancel = true,
+            Some(job) if job.assigned_to == Some(builder_id) => {
+                // Stale heartbeat racing with completion: the job is already
+                // terminal. Clear any stale builder pointer, but do not cancel
+                // the agent, which is otherwise healthy and ready for new work.
+                if builder.current_job == Some(job_id) {
+                    builder.current_job = None;
+                    if builder.state == BuilderState::Busy {
+                        builder.state = BuilderState::Online;
+                    }
+                }
+            }
+            _ => {
+                cancel = true;
+                if builder.current_job == Some(job_id) {
+                    builder.current_job = None;
+                    if builder.state == BuilderState::Busy {
+                        builder.state = BuilderState::Online;
+                    }
+                }
+            }
+        },
+        None => {
+            // A heartbeat with no current job clears a stale pointer to a
+            // finished or reassigned job, while not disturbing an active job
+            // if this heartbeat raced with a just-claimed job.
+            if let Some(job_id) = builder.current_job {
+                let still_active = state.jobs.get(&job_id).is_some_and(|job| {
+                    job.state.is_active() && job.assigned_to == Some(builder_id)
+                });
+                if !still_active {
+                    builder.current_job = None;
+                    if builder.state == BuilderState::Busy {
+                        builder.state = BuilderState::Online;
+                    }
+                }
+            }
         }
     }
     store.save(state)?;
@@ -977,6 +1046,122 @@ mod tests {
         assert_eq!(state.jobs[&job_id].state, JobState::Ready);
         assert_eq!(state.jobs[&job_id].assigned_to, None);
         assert_eq!(state.builders[&builder_id].current_job, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn re_registration_releases_previous_job() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 1;
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let info = register_builder(
+            &mut state,
+            &store,
+            BuilderRegistration {
+                name: "test-builder".to_string(),
+                hostname: "test-host".to_string(),
+                architecture: "x86_64".to_string(),
+                target_architecture: "x86_64".to_string(),
+                secondary_architectures: Vec::new(),
+                capacity: 1,
+                labels: Vec::new(),
+                token: None,
+            },
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(info.id, builder_id);
+        assert_eq!(info.current_job, None);
+        assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
+        assert_eq!(state.jobs[&job_id].state, JobState::Ready);
+        assert_eq!(state.jobs[&job_id].assigned_to, None);
+        assert_eq!(state.jobs[&job_id].started_at, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_heartbeat_does_not_rewedge_builder_on_terminal_job() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let cancel = heartbeat(&mut state, &store, builder_id, Some(job_id), 10).unwrap();
+        assert!(!cancel);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+        assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn heartbeat_without_job_clears_stale_terminal_job() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Failed, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let cancel = heartbeat(&mut state, &store, builder_id, None, 10).unwrap();
+        assert!(!cancel);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+        assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claim_recovers_from_stale_current_job() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut old_job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
+        old_job.assigned_to = Some(builder_id);
+        let old_job_id = old_job.id;
+        state.jobs.insert(old_job_id, old_job);
+
+        let new_job = make_job("bar", JobState::Ready, &[], &["bar-1.0"]);
+        let new_job_id = new_job.id;
+        state.jobs.insert(new_job_id, new_job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(old_job_id);
+
+        let claimed = claim(&mut state, &store, builder_id, 10).unwrap();
+        assert_eq!(claimed.unwrap().id, new_job_id);
+        assert_eq!(state.builders[&builder_id].current_job, Some(new_job_id));
+        assert_eq!(state.jobs[&new_job_id].state, JobState::Assigned);
 
         let _ = std::fs::remove_dir_all(dir);
     }
