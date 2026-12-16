@@ -129,9 +129,9 @@ pub fn fetch(port: &Port, layout: &SourceLayout, spec: &SourceSpec) -> Result<()
         if layout.uri_file().exists() {
             return Ok(());
         }
-        // Incomplete download: remove it before retrying.
-        util::remove_dir_if_exists(&layout.fetch_target)?;
-        let _ = fs::remove_file(&layout.fetch_target);
+        // Incomplete download: remove it before retrying. The fetch target can
+        // be a file (archive) or a directory (git checkout / copied directory).
+        remove_path_if_exists(&layout.fetch_target)?;
     }
 
     let uris = source_uris(port, spec);
@@ -775,10 +775,18 @@ pub fn recipe_sources_are_patched(port: &Port, recipe: &Recipe) -> bool {
     patch_phase_tagged(&layout.source_dir)
 }
 
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => util::remove_dir_if_exists(path),
+        Ok(_) => fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
 /// Remove fetched sources for a port.
 pub fn clean(port: &Port, layout: &SourceLayout) {
-    let _ = util::remove_dir_if_exists(&layout.fetch_target);
-    let _ = fs::remove_file(&layout.fetch_target);
+    let _ = remove_path_if_exists(&layout.fetch_target);
     let _ = fs::remove_file(layout.uri_file());
     let _ = util::remove_dir_if_exists(&layout.source_base_dir);
     let _ = port;
@@ -815,6 +823,23 @@ mod tests {
         assert_eq!(detect_archive(&zip), ArchiveKind::Zip);
         let (_dir2, seven) = magic_file("archive2", b"7z\xbc\xaf\x27\x1crest");
         assert_eq!(detect_archive(&seven), ArchiveKind::SevenZip);
+    }
+
+    #[test]
+    fn remove_path_if_exists_handles_files_and_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("archive.tar.gz");
+        fs::write(&file, b"partial").expect("write file");
+        remove_path_if_exists(&file).expect("remove file");
+        assert!(!file.exists());
+
+        let subdir = dir.path().join("checkout");
+        fs::create_dir_all(&subdir).expect("create dir");
+        fs::write(subdir.join("file"), b"x").expect("write nested file");
+        remove_path_if_exists(&subdir).expect("remove dir");
+        assert!(!subdir.exists());
+
+        remove_path_if_exists(&file).expect("missing path is ok");
     }
 
     #[test]
