@@ -347,12 +347,54 @@ pub fn register_builder(
     Ok(info)
 }
 
+/// Release an active job the builder is no longer executing, for example
+/// because the agent's completion request failed and it went back to asking
+/// for work. Returns true if the job was failed because it exhausted its
+/// attempts.
+fn release_abandoned_job(
+    state: &mut State,
+    store: &Store,
+    job_id: Uuid,
+    builder_id: Uuid,
+    now: u64,
+    max_attempts: u32,
+) -> bool {
+    let mut failed = false;
+    if let Some(job) = state.jobs.get_mut(&job_id) {
+        if job.state.is_active() && job.assigned_to == Some(builder_id) {
+            job.assigned_to = None;
+            job.started_at = None;
+            job.updated_at = now;
+            job.error = None;
+            if job.attempts >= max_attempts {
+                job.state = JobState::Failed;
+                job.finished_at = Some(now);
+                job.error = Some("builder abandoned job too many times".to_string());
+                failed = true;
+            } else {
+                job.state = JobState::Ready;
+            }
+            store.discard_staged_artifacts(job_id);
+        }
+    }
+    if let Some(builder) = state.builders.get_mut(&builder_id) {
+        if builder.current_job == Some(job_id) {
+            builder.current_job = None;
+            if builder.state == BuilderState::Busy {
+                builder.state = BuilderState::Online;
+            }
+        }
+    }
+    failed
+}
+
 /// Claim the next ready job for a builder.
 pub fn claim(
     state: &mut State,
     store: &Store,
     builder_id: Uuid,
     now: u64,
+    max_attempts: u32,
 ) -> ikubuilder_core::Result<Option<BuildJob>> {
     let Some(mut builder) = state.builders.get(&builder_id).cloned() else {
         return Err(ikubuilder_core::Error::msg("unknown builder"));
@@ -365,13 +407,32 @@ pub fn claim(
             job.state.is_active() && job.assigned_to == Some(builder_id)
         });
         if still_active {
-            return Ok(None);
+            // A builder only asks for work when it is idle. If the server still
+            // thinks it owns an active job, the agent abandoned it (for example
+            // its completion request failed). Requeue it instead of returning
+            // no work forever while heartbeats keep the lease alive.
+            let failed = release_abandoned_job(
+                state,
+                store,
+                current_job,
+                builder_id,
+                now,
+                max_attempts,
+            );
+            if failed {
+                propagate_lost(state, &current_job, now);
+                finish_runs(state, now);
+            }
+            recompute_ready(state, now);
         }
         if let Some(stored) = state.builders.get_mut(&builder_id) {
-            stored.current_job = None;
-            if stored.state == BuilderState::Busy {
-                stored.state = BuilderState::Online;
+            if stored.current_job == Some(current_job) {
+                stored.current_job = None;
+                if stored.state == BuilderState::Busy {
+                    stored.state = BuilderState::Online;
+                }
             }
+            builder.state = stored.state;
         }
         builder.current_job = None;
     }
@@ -392,6 +453,7 @@ pub fn claim(
         if let Some(builder) = state.builders.get_mut(&builder_id) {
             builder.last_seen = now;
         }
+        update_build_status(state);
         store.save(state)?;
         return Ok(None);
     };
@@ -408,6 +470,7 @@ pub fn claim(
         builder.current_job = Some(job_id);
         builder.last_seen = now;
     }
+    update_build_status(state);
     store.save(state)?;
     Ok(state.jobs.get(&job_id).cloned())
 }
@@ -1248,10 +1311,65 @@ mod tests {
         builder.state = BuilderState::Busy;
         builder.current_job = Some(old_job_id);
 
-        let claimed = claim(&mut state, &store, builder_id, 10).unwrap();
+        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
         assert_eq!(claimed.unwrap().id, new_job_id);
         assert_eq!(state.builders[&builder_id].current_job, Some(new_job_id));
         assert_eq!(state.jobs[&new_job_id].state, JobState::Assigned);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claim_requeues_abandoned_active_job_instead_of_wedging_builder() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 1;
+        job.started_at = Some(0);
+        state.jobs.insert(job_id, job);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
+        assert_eq!(claimed.unwrap().id, job_id);
+        assert_eq!(state.jobs[&job_id].state, JobState::Assigned);
+        assert_eq!(state.jobs[&job_id].attempts, 2);
+        assert_eq!(state.builders[&builder_id].current_job, Some(job_id));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claim_fails_abandoned_job_after_max_attempts_and_loses_dependents() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.attempts = 3;
+        state.jobs.insert(job_id, job);
+        let dependent = make_job("bar", JobState::Blocked, &["foo-1.0"], &["bar-1.0"]);
+        let dependent_id = dependent.id;
+        state.jobs.insert(dependent_id, dependent);
+
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let claimed = claim(&mut state, &store, builder_id, 10, 3).unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(state.jobs[&job_id].state, JobState::Failed);
+        assert_eq!(state.jobs[&dependent_id].state, JobState::Lost);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+        assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
 
         let _ = std::fs::remove_dir_all(dir);
     }

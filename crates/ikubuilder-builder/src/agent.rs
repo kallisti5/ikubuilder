@@ -439,9 +439,27 @@ fn complete_job(
         artifacts,
         duration_secs,
     };
-    client
-        .post_json_ok(&format!("/api/v1/jobs/{}/complete", job.id), &completion)
-        .with_context(|| format!("completing job {}", job.id))
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    loop {
+        match client.post_json_ok(&format!("/api/v1/jobs/{}/complete", job.id), &completion) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= ATTEMPTS => {
+                return Err(error).with_context(|| format!("completing job {}", job.id));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "completing job {} failed (attempt {}/{}): {:#}",
+                    job.id,
+                    attempt,
+                    ATTEMPTS,
+                    error
+                );
+                std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
+                attempt += 1;
+            }
+        }
+    }
 }
 
 /// Forwards build output to the server in batches.

@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
         repository: repository.clone(),
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        max_attempts: args.max_attempts,
     };
     let _ticker =
         api::spawn_lease_ticker(app_state.clone(), args.heartbeat_timeout, args.max_attempts);

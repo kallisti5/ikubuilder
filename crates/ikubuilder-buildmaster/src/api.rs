@@ -29,6 +29,7 @@ pub struct AppState {
     pub repository: Arc<Repository>,
     pub token: Option<String>,
     pub version: String,
+    pub max_attempts: u32,
 }
 
 /// The axum application.
@@ -199,7 +200,13 @@ async fn claim(
 ) -> Result<Json<ClaimResponse>, ApiFailure> {
     authorize(&app, &headers, None)?;
     let mut state = app.state.write().await;
-    let job = scheduler::claim(&mut state, &app.store, request.builder_id, util::now_secs())?;
+    let job = scheduler::claim(
+        &mut state,
+        &app.store,
+        request.builder_id,
+        util::now_secs(),
+        app.max_attempts,
+    )?;
     Ok(Json(ClaimResponse { job }))
 }
 
