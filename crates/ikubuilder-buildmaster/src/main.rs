@@ -17,6 +17,7 @@ use ikubuilder_protocol::{EnqueueMode, EnqueueRequest};
 use tokio::net::TcpListener;
 
 mod api;
+mod artifact;
 mod scheduler;
 mod state;
 

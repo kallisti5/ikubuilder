@@ -215,20 +215,23 @@ fn execute_job(
     match result {
         Ok(outputs) => {
             log.push("build succeeded; uploading packages");
-            if let Err(error) = upload_artifacts(client, job, &outputs, &mut log) {
-                log.push(&format!("upload failed: {:#}", error));
-                log.flush();
-                complete_job(
-                    client,
-                    job,
-                    builder_id,
-                    false,
-                    Some(format!("upload failed: {:#}", error)),
-                    Vec::new(),
-                    started.elapsed().as_secs(),
-                )?;
-                return Ok(());
-            }
+            let artifacts = match upload_artifacts(client, job, &outputs, &mut log) {
+                Ok(artifacts) => artifacts,
+                Err(error) => {
+                    log.push(&format!("upload failed: {:#}", error));
+                    log.flush();
+                    complete_job(
+                        client,
+                        job,
+                        builder_id,
+                        false,
+                        Some(format!("upload failed: {:#}", error)),
+                        Vec::new(),
+                        started.elapsed().as_secs(),
+                    )?;
+                    return Ok(());
+                }
+            };
             log.flush();
             complete_job(
                 client,
@@ -236,7 +239,7 @@ fn execute_job(
                 builder_id,
                 true,
                 None,
-                Vec::new(),
+                artifacts,
                 started.elapsed().as_secs(),
             )?;
             tracing::info!("build succeeded: {}", job.spec.port_id);

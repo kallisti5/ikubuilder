@@ -113,6 +113,7 @@ pub struct Store {
     pub packages_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub repository_dir: PathBuf,
+    pub staging_dir: PathBuf,
     state_file: PathBuf,
 }
 
@@ -122,7 +123,14 @@ impl Store {
         let packages_dir = data_dir.join("packages");
         let logs_dir = data_dir.join("logs");
         let repository_dir = data_dir.join("repository");
-        for directory in [&data_dir, &packages_dir, &logs_dir, &repository_dir] {
+        let staging_dir = data_dir.join("staging");
+        for directory in [
+            &data_dir,
+            &packages_dir,
+            &logs_dir,
+            &repository_dir,
+            &staging_dir,
+        ] {
             fs::create_dir_all(directory).map_err(ikubuilder_core::Error::Io)?;
         }
         Ok(Store {
@@ -130,6 +138,7 @@ impl Store {
             packages_dir,
             logs_dir,
             repository_dir,
+            staging_dir,
         })
     }
 
@@ -172,24 +181,76 @@ impl Store {
     }
 
     pub fn artifact_path(&self, name: &str) -> ikubuilder_core::Result<PathBuf> {
-        if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name == "."
-            || name == ".."
-        {
-            return Err(ikubuilder_core::Error::msg(format!(
-                "invalid artifact name '{}'",
-                name
-            )));
-        }
+        validate_artifact_name(name)?;
         Ok(self.packages_dir.join(name))
     }
 
-    pub fn store_artifact(&self, name: &str, bytes: &[u8]) -> ikubuilder_core::Result<PathBuf> {
-        let path = self.artifact_path(name)?;
+    pub fn staged_artifact_path(
+        &self,
+        job_id: Uuid,
+        name: &str,
+    ) -> ikubuilder_core::Result<PathBuf> {
+        validate_artifact_name(name)?;
+        Ok(self.staging_dir.join(job_id.to_string()).join(name))
+    }
+
+    /// Store an upload in the job's staging area. Staged artifacts are not
+    /// served or considered available until the job completes successfully.
+    pub fn store_staged_artifact(
+        &self,
+        job_id: Uuid,
+        name: &str,
+        bytes: &[u8],
+    ) -> ikubuilder_core::Result<PathBuf> {
+        let path = self.staged_artifact_path(job_id, name)?;
         util::write_atomic(&path, bytes)?;
         Ok(path)
+    }
+
+    pub fn discard_staged_artifact(
+        &self,
+        job_id: Uuid,
+        name: &str,
+    ) -> ikubuilder_core::Result<()> {
+        let path = self.staged_artifact_path(job_id, name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ikubuilder_core::Error::Io(error)),
+        }
+    }
+
+    pub fn discard_staged_artifacts(&self, job_id: Uuid) {
+        let path = self.staging_dir.join(job_id.to_string());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    /// Move a validated staged artifact into the canonical package store.
+    pub fn promote_staged_artifact(
+        &self,
+        job_id: Uuid,
+        name: &str,
+    ) -> ikubuilder_core::Result<PathBuf> {
+        let source = self.staged_artifact_path(job_id, name)?;
+        let target = self.artifact_path(name)?;
+        if !source.is_file() {
+            return Err(ikubuilder_core::Error::msg(format!(
+                "staged artifact {} does not exist",
+                source.display()
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(ikubuilder_core::Error::Io)?;
+        }
+        if target.exists() {
+            fs::remove_file(&target).map_err(ikubuilder_core::Error::Io)?;
+        }
+        fs::rename(&source, &target).or_else(|_| {
+            fs::copy(&source, &target).map_err(ikubuilder_core::Error::Io)?;
+            fs::remove_file(&source).map_err(ikubuilder_core::Error::Io)?;
+            Ok::<(), ikubuilder_core::Error>(())
+        })?;
+        Ok(target)
     }
 
     pub fn log_path(&self, job_id: Uuid) -> PathBuf {
@@ -218,6 +279,21 @@ impl Store {
     pub fn read_log(&self, job_id: Uuid) -> String {
         fs::read_to_string(self.log_path(job_id)).unwrap_or_default()
     }
+}
+
+fn validate_artifact_name(name: &str) -> ikubuilder_core::Result<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err(ikubuilder_core::Error::msg(format!(
+            "invalid artifact name '{}'",
+            name
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

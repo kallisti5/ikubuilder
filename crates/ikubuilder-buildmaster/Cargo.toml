@@ -23,5 +23,6 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+hpkg.workspace = true
 ikubuilder-core.workspace = true
 ikubuilder-protocol.workspace = true

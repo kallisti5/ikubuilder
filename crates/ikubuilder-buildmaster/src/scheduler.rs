@@ -310,6 +310,7 @@ pub fn register_builder(
                 job.state = JobState::Ready;
                 job.updated_at = now;
             }
+            store.discard_staged_artifacts(job_id);
         }
     }
 
@@ -521,6 +522,7 @@ pub fn complete(
         ));
     }
     if job.state.is_terminal() {
+        store.discard_staged_artifacts(job_id);
         return Ok(());
     }
 
@@ -528,9 +530,21 @@ pub fn complete(
     let mut error = completion.error.clone();
 
     if success {
-        // Verify that every expected package arrived and matches its metadata.
+        // Validate every staged artifact before publishing any of them.
         for artifact in &job.spec.artifacts {
-            let path = match store.artifact_path(&artifact.hpkg_name) {
+            let Some(meta) = completion
+                .artifacts
+                .iter()
+                .find(|meta| meta.hpkg_name == artifact.hpkg_name)
+            else {
+                success = false;
+                error = Some(format!(
+                    "missing artifact metadata for {}",
+                    artifact.hpkg_name
+                ));
+                break;
+            };
+            let path = match store.staged_artifact_path(job_id, &artifact.hpkg_name) {
                 Ok(path) => path,
                 Err(artifact_error) => {
                     success = false;
@@ -543,31 +557,64 @@ pub fn complete(
                 error = Some(format!("missing artifact {}", artifact.hpkg_name));
                 break;
             }
-            if let Some(meta) = completion
-                .artifacts
-                .iter()
-                .find(|meta| meta.hpkg_name == artifact.hpkg_name)
-            {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if meta.size != 0 && size != meta.size {
+            if let Err(validation_error) = crate::artifact::validate_hpkg(&path, artifact) {
+                success = false;
+                error = Some(validation_error.to_string());
+                break;
+            }
+            let size = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata.len(),
+                Err(metadata_error) => {
                     success = false;
                     error = Some(format!(
-                        "artifact {} has size {}, expected {}",
-                        artifact.hpkg_name, size, meta.size
+                        "reading artifact {} metadata: {}",
+                        artifact.hpkg_name, metadata_error
                     ));
                     break;
                 }
-                if !meta.sha256.is_empty() {
-                    let actual = util::sha256_file(&path)?;
-                    if !actual.eq_ignore_ascii_case(&meta.sha256) {
-                        success = false;
-                        error = Some(format!("artifact {} checksum mismatch", artifact.hpkg_name));
-                        break;
-                    }
+            };
+            if meta.size != size {
+                success = false;
+                error = Some(format!(
+                    "artifact {} has size {}, expected {}",
+                    artifact.hpkg_name, size, meta.size
+                ));
+                break;
+            }
+            let actual = match util::sha256_file(&path) {
+                Ok(hash) => hash,
+                Err(hash_error) => {
+                    success = false;
+                    error = Some(format!(
+                        "hashing artifact {}: {}",
+                        artifact.hpkg_name, hash_error
+                    ));
+                    break;
                 }
+            };
+            if meta.sha256.is_empty() || !actual.eq_ignore_ascii_case(&meta.sha256) {
+                success = false;
+                error = Some(format!("artifact {} checksum mismatch", artifact.hpkg_name));
+                break;
             }
         }
     }
+
+    if success {
+        for artifact in &job.spec.artifacts {
+            if let Err(promote_error) =
+                store.promote_staged_artifact(job_id, &artifact.hpkg_name)
+            {
+                success = false;
+                error = Some(format!(
+                    "publishing artifact {}: {}",
+                    artifact.hpkg_name, promote_error
+                ));
+                break;
+            }
+        }
+    }
+    store.discard_staged_artifacts(job_id);
 
     if let Some(job) = state.jobs.get_mut(&job_id) {
         job.finished_at = Some(now);
@@ -766,6 +813,7 @@ pub fn expire_leases(
                 job.state = JobState::Ready;
             }
         }
+        store.discard_staged_artifacts(job_id);
     }
     for builder in state.builders.values_mut() {
         if builder.state == BuilderState::Lost {
@@ -967,6 +1015,48 @@ mod tests {
         assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
     }
 
+    fn write_test_hpkg(
+        path: &std::path::Path,
+        name: &str,
+        version: &str,
+        revision: u32,
+        architecture: &str,
+    ) {
+        use hpkg::hpkg_common::{ARCH_ANY, ARCH_X86_64};
+        use hpkg::package_writer::PackageWriter;
+
+        let arch = match architecture {
+            "x86_64" => ARCH_X86_64,
+            "any" => ARCH_ANY,
+            _ => 0,
+        };
+        let mut writer = PackageWriter::new(path);
+        writer
+            .set_name(name)
+            .set_summary("Test package")
+            .set_architecture(arch)
+            .set_compression(hpkg::hpkg_common::B_HPKG_COMPRESSION_NONE);
+        let package_info = format!(
+            "name\t\t\t{}\nversion\t\t\t{}-{}\narchitecture\t\t{}\n",
+            name, version, revision, architecture
+        );
+        writer.add_file(".PackageInfo", package_info.as_bytes());
+        writer.add_file("data/example", b"hello");
+        writer.finish().expect("write test hpkg");
+    }
+
+    fn test_artifact(name: &str, version: &str, revision: u32, architecture: &str) -> ArtifactSpec {
+        let versioned_name = format!("{}-{}-{}", name, version, revision);
+        ArtifactSpec {
+            name: name.to_string(),
+            version: version.to_string(),
+            versioned_name,
+            hpkg_name: format!("{}-{}-{}-{}.hpkg", name, version, revision, architecture),
+            architecture: architecture.to_string(),
+            extension: String::new(),
+        }
+    }
+
     fn test_store() -> (Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "ikubuilder-buildmaster-test-{}",
@@ -1162,6 +1252,222 @@ mod tests {
         assert_eq!(claimed.unwrap().id, new_job_id);
         assert_eq!(state.builders[&builder_id].current_job, Some(new_job_id));
         assert_eq!(state.jobs[&new_job_id].state, JobState::Assigned);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completion_validates_and_publishes_staged_artifact() {
+        use ikubuilder_protocol::{ArtifactMeta, JobCompletion};
+
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+        let artifact = test_artifact("foo", "1.2", 3, "x86_64");
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.spec.artifacts = vec![artifact.clone()];
+        state.jobs.insert(job_id, job);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let fixture = dir.join("fixture.hpkg");
+        write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
+        let bytes = std::fs::read(&fixture).unwrap();
+        let sha256 = util::sha256_file(&fixture).unwrap();
+        let size = bytes.len() as u64;
+        store
+            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .unwrap();
+
+        complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            JobCompletion {
+                builder_id,
+                success: true,
+                error: None,
+                artifacts: vec![ArtifactMeta {
+                    hpkg_name: artifact.hpkg_name.clone(),
+                    sha256,
+                    size,
+                }],
+                duration_secs: 1,
+            },
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(state.jobs[&job_id].state, JobState::Succeeded);
+        assert!(store.artifact_path(&artifact.hpkg_name).unwrap().is_file());
+        assert!(!store.staging_dir.join(job_id.to_string()).exists());
+        assert!(state.available.contains("foo-1.2-3"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completion_rejects_missing_artifact_metadata() {
+        use ikubuilder_protocol::JobCompletion;
+
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+        let artifact = test_artifact("foo", "1.2", 3, "x86_64");
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.spec.artifacts = vec![artifact.clone()];
+        state.jobs.insert(job_id, job);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        let fixture = dir.join("fixture.hpkg");
+        write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
+        let bytes = std::fs::read(&fixture).unwrap();
+        store
+            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .unwrap();
+
+        complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            JobCompletion {
+                builder_id,
+                success: true,
+                error: None,
+                artifacts: Vec::new(),
+                duration_secs: 1,
+            },
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(state.jobs[&job_id].state, JobState::Failed);
+        assert!(state.jobs[&job_id]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing artifact metadata"));
+        assert!(!store.artifact_path(&artifact.hpkg_name).unwrap().exists());
+        assert!(!store.staging_dir.join(job_id.to_string()).exists());
+        assert!(!state.available.contains("foo-1.2-3"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completion_rejects_invalid_hpkg_and_checksum_mismatch() {
+        use ikubuilder_protocol::{ArtifactMeta, JobCompletion};
+
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+        let artifact = test_artifact("foo", "1.2", 3, "x86_64");
+
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.2-3"]);
+        let job_id = job.id;
+        job.assigned_to = Some(builder_id);
+        job.spec.artifacts = vec![artifact.clone()];
+        state.jobs.insert(job_id, job);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job_id);
+
+        // A well-formed upload with mismatched metadata is rejected before it
+        // can enter the canonical package store.
+        let fixture = dir.join("fixture.hpkg");
+        write_test_hpkg(&fixture, "foo", "1.2", 3, "x86_64");
+        let bytes = std::fs::read(&fixture).unwrap();
+        let size = bytes.len() as u64;
+        store
+            .store_staged_artifact(job_id, &artifact.hpkg_name, &bytes)
+            .unwrap();
+
+        complete(
+            &mut state,
+            &store,
+            builder_id,
+            job_id,
+            JobCompletion {
+                builder_id,
+                success: true,
+                error: None,
+                artifacts: vec![ArtifactMeta {
+                    hpkg_name: artifact.hpkg_name.clone(),
+                    sha256: "0".repeat(64),
+                    size,
+                }],
+                duration_secs: 1,
+            },
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(state.jobs[&job_id].state, JobState::Failed);
+        assert!(state.jobs[&job_id]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("checksum mismatch"));
+        assert!(!store.artifact_path(&artifact.hpkg_name).unwrap().exists());
+
+        // Invalid package bytes fail hpkg parsing even if the hash matches.
+        let job2 = make_job("bar", JobState::Running, &[], &["bar-1.2-3"]);
+        let job2_id = job2.id;
+        let artifact2 = test_artifact("bar", "1.2", 3, "x86_64");
+        let mut job2 = job2;
+        job2.assigned_to = Some(builder_id);
+        job2.spec.artifacts = vec![artifact2.clone()];
+        state.jobs.insert(job2_id, job2);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(job2_id);
+
+        let garbage = b"not a haiku package";
+        let garbage_path = dir.join("garbage.hpkg");
+        std::fs::write(&garbage_path, garbage).unwrap();
+        let garbage_sha = util::sha256_file(&garbage_path).unwrap();
+        store
+            .store_staged_artifact(job2_id, &artifact2.hpkg_name, garbage)
+            .unwrap();
+
+        complete(
+            &mut state,
+            &store,
+            builder_id,
+            job2_id,
+            JobCompletion {
+                builder_id,
+                success: true,
+                error: None,
+                artifacts: vec![ArtifactMeta {
+                    hpkg_name: artifact2.hpkg_name.clone(),
+                    sha256: garbage_sha,
+                    size: garbage.len() as u64,
+                }],
+                duration_secs: 1,
+            },
+            11,
+        )
+        .unwrap();
+
+        assert_eq!(state.jobs[&job2_id].state, JobState::Failed);
+        assert!(state.jobs[&job2_id]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid hpkg"));
+        assert!(!store.artifact_path(&artifact2.hpkg_name).unwrap().exists());
 
         let _ = std::fs::remove_dir_all(dir);
     }

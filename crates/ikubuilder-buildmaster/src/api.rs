@@ -249,18 +249,62 @@ async fn get_package(
 async fn upload_artifact(
     State(app): State<AppState>,
     headers: HeaderMap,
-    Path((_id, name)): Path<(Uuid, String)>,
+    Path((id, name)): Path<(Uuid, String)>,
     body: Bytes,
 ) -> Result<Json<ArtifactMeta>, ApiFailure> {
     authorize(&app, &headers, None)?;
-    let path = app.store.store_artifact(&name, &body)?;
-    let sha256 = util::sha256_file(&path)?;
-    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    Ok(Json(ArtifactMeta {
-        hpkg_name: name,
-        sha256,
-        size,
-    }))
+
+    let artifact = {
+        let state = app.state.read().await;
+        let job = state.jobs.get(&id).ok_or_else(|| {
+            ApiFailure::new(
+                StatusCode::NOT_FOUND,
+                format!("job {} not found", id),
+            )
+        })?;
+        if !job.state.is_active() {
+            return Err(ApiFailure::bad_request(format!(
+                "job {} is not active",
+                id
+            )));
+        }
+        job.spec
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.hpkg_name == name)
+            .cloned()
+            .ok_or_else(|| {
+                ApiFailure::bad_request(format!(
+                    "artifact {} is not expected for job {}",
+                    name, id
+                ))
+            })?
+    };
+
+    let path = app.store.store_staged_artifact(id, &name, &body)?;
+    let validation_path = path.clone();
+    let checked = tokio::task::spawn_blocking(move || -> Result<(String, u64), String> {
+        crate::artifact::validate_hpkg(&validation_path, &artifact)
+            .map_err(|error| error.to_string())?;
+        let sha256 = util::sha256_file(&validation_path).map_err(|error| error.to_string())?;
+        let size = std::fs::metadata(&validation_path)
+            .map_err(|error| error.to_string())?
+            .len();
+        Ok((sha256, size))
+    })
+    .await?;
+
+    match checked {
+        Ok((sha256, size)) => Ok(Json(ArtifactMeta {
+            hpkg_name: name,
+            sha256,
+            size,
+        })),
+        Err(error) => {
+            app.store.discard_staged_artifact(id, &name)?;
+            Err(ApiFailure::bad_request(error))
+        }
+    }
 }
 
 async fn complete(
