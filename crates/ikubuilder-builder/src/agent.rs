@@ -152,13 +152,17 @@ pub fn run(args: AgentConfig) -> Result<()> {
 }
 
 fn load_config(args: &AgentConfig) -> Result<(Config, Platform)> {
+    let ports_tree = std::path::absolute(&args.ports_tree)
+        .with_context(|| format!("resolving ports tree {}", args.ports_tree.display()))?;
+    let build_dir = std::path::absolute(&args.build_dir)
+        .with_context(|| format!("resolving build directory {}", args.build_dir.display()))?;
     match &args.haikuports_config {
         Some(path) => {
             let mut config = Config::load(Some(path))?;
-            config.tree_path = args.ports_tree.clone();
-            config.output_directory = args.build_dir.clone();
-            config.packages_path = args.build_dir.join("packages");
-            config.repository_path = args.build_dir.join("repository");
+            config.tree_path = ports_tree;
+            config.output_directory = build_dir.clone();
+            config.packages_path = build_dir.join("packages");
+            config.repository_path = build_dir.join("repository");
             if let Some(licenses) = &args.licenses_directory {
                 config.licenses_directory = Some(licenses.clone());
             }
@@ -176,8 +180,8 @@ fn load_config(args: &AgentConfig) -> Result<(Config, Platform)> {
                 Some(PathBuf::from("/boot/system/data/licenses")).filter(|p| p.is_dir())
             });
             let config = Config::for_builder(
-                args.ports_tree.clone(),
-                args.build_dir.clone(),
+                ports_tree,
+                build_dir,
                 packager,
                 platform.target_architecture.clone(),
                 platform.secondary_target_architectures.clone(),

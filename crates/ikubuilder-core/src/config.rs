@@ -121,16 +121,23 @@ impl Config {
         } else {
             tree_path
         };
+        let tree_path = absolute(tree_path);
 
-        let output_directory = get("OUTPUT_DIRECTORY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| tree_path.clone());
-        let packages_path = get("PACKAGES_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| output_directory.join("packages"));
-        let repository_path = get("REPOSITORY_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| output_directory.join("repository"));
+        let output_directory = absolute(
+            get("OUTPUT_DIRECTORY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| tree_path.clone()),
+        );
+        let packages_path = absolute(
+            get("PACKAGES_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| output_directory.join("packages")),
+        );
+        let repository_path = absolute(
+            get("REPOSITORY_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| output_directory.join("repository")),
+        );
 
         let packager = required("PACKAGER")?;
         let (packager_name, packager_email) = parse_packager(&packager)?;
@@ -212,6 +219,8 @@ impl Config {
         licenses_directory: Option<PathBuf>,
     ) -> Result<Self> {
         let (packager_name, packager_email) = parse_packager(&packager)?;
+        let tree_path = absolute(tree_path);
+        let work_dir = absolute(work_dir);
         let packages_path = work_dir.join("packages");
         let repository_path = work_dir.join("repository");
         Ok(Config {
@@ -302,6 +311,20 @@ fn pair_lists(architectures: &[Arch], value: Option<String>) -> Result<BTreeMap<
         .zip(entries)
         .map(|(arch, path)| (arch.to_string(), PathBuf::from(path)))
         .collect())
+}
+
+/// Resolve a possibly-relative path against the current working directory.
+///
+/// Paths from the configuration are passed into recipes and subprocesses that
+/// run with a different working directory, so they must be absolute.
+pub fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
 }
 
 fn parse_packager(value: &str) -> Result<(String, String)> {
@@ -407,5 +430,31 @@ mod tests {
     fn unquotes_values() {
         assert_eq!(unquote("\"hello world\""), "hello world");
         assert_eq!(unquote("\"a\\nb\""), "a\nb");
+    }
+
+    #[test]
+    fn resolves_relative_paths_to_absolute() {
+        let relative = PathBuf::from("relative/repository");
+        assert!(absolute(relative).is_absolute());
+
+        let already_absolute = PathBuf::from("/tmp/repository");
+        assert_eq!(absolute(already_absolute.clone()), already_absolute);
+    }
+
+    #[test]
+    fn builder_config_paths_are_absolute() {
+        let config = Config::for_builder(
+            PathBuf::from("haikuports"),
+            PathBuf::from("builder-work"),
+            "Jane Doe <jane@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert!(config.tree_path.is_absolute());
+        assert!(config.output_directory.is_absolute());
+        assert!(config.packages_path.is_absolute());
+        assert!(config.repository_path.is_absolute());
     }
 }

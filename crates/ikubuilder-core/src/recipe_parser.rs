@@ -36,7 +36,10 @@ pub struct ParseInput {
 pub fn parse_recipe(input: &ParseInput) -> Result<Recipe> {
     let is_meta_port = input.category == "meta-ports";
 
-    let prepared = prepare_recipe_file(&input.path, &input.prepared_path)?;
+    // Recipes are evaluated from the port directory, so a relative prepared
+    // recipe path would be resolved there instead of the process directory.
+    let prepared_path = std::path::absolute(&input.prepared_path)?;
+    let prepared = prepare_recipe_file(&input.path, &prepared_path)?;
     let parsed = evaluate(&prepared, &input.shell_variables, &input.path)?;
 
     build_recipe(input, parsed, is_meta_port)

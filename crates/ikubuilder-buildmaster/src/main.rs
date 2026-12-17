@@ -86,12 +86,14 @@ async fn main() -> Result<()> {
         (None, None) => None,
     };
 
-    let store = std::sync::Arc::new(Store::open(&args.data_dir)?);
+    let data_dir = std::path::absolute(&args.data_dir)
+        .with_context(|| format!("resolving data directory {}", args.data_dir.display()))?;
+    let store = std::sync::Arc::new(Store::open(&data_dir)?);
     tracing::debug!("using state database {}", store.database_path().display());
 
     let mut config = Config::load(args.config.as_deref())?;
     // The buildmaster owns its own package and repository directories.
-    config.output_directory = args.data_dir.clone();
+    config.output_directory = data_dir;
     config.packages_path = store.packages_dir.clone();
     config.repository_path = store.repository_dir.clone();
 

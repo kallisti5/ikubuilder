@@ -46,7 +46,8 @@ impl Context {
     ) -> Result<Self> {
         let mut config = Config::load(config_path.as_deref()).context("loading configuration")?;
         if let Some(tree) = ports_tree {
-            config.tree_path = tree;
+            config.tree_path = std::path::absolute(&tree)
+                .with_context(|| format!("resolving ports tree {}", tree.display()))?;
         }
         if let Some(create) = create_source_packages {
             config.create_source_packages = create;
