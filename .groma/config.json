@@ -1,0 +1,23 @@
+{
+  "scanners": [
+    {
+      "id": "rust",
+      "source": "@groma/scanner-rust@0.2.6",
+      "include": [
+        "**/*.rs",
+        "**/Cargo.toml"
+      ],
+      "exclude": [
+        "target/",
+        "vendor/"
+      ]
+    }
+  ],
+  "workSources": [
+    {
+      "id": "backlog",
+      "version": "1.57.4"
+    }
+  ],
+  "webHost": "127.0.0.1"
+}
