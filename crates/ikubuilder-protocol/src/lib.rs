@@ -35,7 +35,7 @@ fn default_capacity() -> u32 {
 }
 
 /// The server-side view of a builder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderInfo {
     pub id: Uuid,
     pub name: String,
@@ -74,7 +74,7 @@ impl BuilderState {
 }
 
 /// A package produced by a job.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactSpec {
     pub name: String,
     pub version: String,
@@ -85,7 +85,7 @@ pub struct ArtifactSpec {
 }
 
 /// A reference to a package that a builder may need to download.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageRef {
     pub versioned_name: String,
     pub hpkg_name: String,
@@ -94,7 +94,7 @@ pub struct PackageRef {
 }
 
 /// The build specification sent to a builder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
     pub port_id: String,
     pub port_name: String,
@@ -153,7 +153,7 @@ impl JobState {
 }
 
 /// A build job.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJob {
     pub id: Uuid,
     pub spec: JobSpec,
@@ -337,7 +337,7 @@ impl ApiError {
 }
 
 /// A build run groups the jobs created by one enqueue request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRun {
     pub id: Uuid,
     pub mode: EnqueueMode,

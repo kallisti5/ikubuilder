@@ -15,8 +15,9 @@ script" buildmaster with a real long-running server.
 ## Highlights
 
 * **Static, dependency-free binaries.** All three programs build as
-  `static-pie` executables against musl. No Python, OpenSSL, SQLite or CMake
-  runtime is required, which matters when bootstrapping a new architecture.
+  `static-pie` executables against musl. No Python, OpenSSL, CMake or external
+  database runtime is required (buildmaster state uses bundled SQLite), which
+  matters when bootstrapping a new architecture.
 * **A real buildmaster server.** Persistent state, a job scheduler with
   dependency-aware readiness, a pull-based builder protocol, an HTTP API and a
   built-in dashboard.
@@ -76,6 +77,9 @@ ELF 64-bit LSB pie executable, x86-64, ... static-pie linked, stripped
 $ ldd target/x86_64-unknown-linux-musl/release/ikubuilder
         statically linked
 ```
+
+The buildmaster bundles SQLite, so cross-compiling it requires a matching C
+compiler (such as `musl-gcc`) in addition to the Rust target.
 
 The same approach works for `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, and the other musl targets.
@@ -193,7 +197,8 @@ Blocked ──(dependencies available)──▶ Ready ──(claimed)──▶ A
 
 Jobs whose dependencies are already in the package store are skipped with a
 "revision bump required" reason, exactly like HaikuPorter. State is persisted to
-`<data-dir>/state.json`; packages and logs live next to it.
+`<data-dir>/state.db`, a local SQLite database; packages and logs live next to
+it.
 
 ## Compatibility and current scope
 

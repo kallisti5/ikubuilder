@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
     };
 
     let store = std::sync::Arc::new(Store::open(&args.data_dir)?);
+    tracing::debug!("using state database {}", store.database_path().display());
 
     let mut config = Config::load(args.config.as_deref())?;
     // The buildmaster owns its own package and repository directories.

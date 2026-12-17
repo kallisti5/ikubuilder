@@ -1,20 +1,34 @@
 //! Persistent state and artifact/log storage for the buildmaster.
+//!
+//! Scheduler state lives in a local SQLite database (`<data-dir>/state.db`).
+//! Each mutation is written as a small transaction containing only the rows
+//! that changed, instead of rewriting a whole JSON document. Logs and package
+//! artifacts remain plain files under `<data-dir>` so they are easy to stream
+//! and back up independently.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use ikubuilder_core::dependency::revisioned_name_from_hpkg;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
-    BuildJob, BuildRun, BuilderInfo, JobCounts, JobState, ServerStatus,
+    ArtifactSpec, BuildJob, BuildRun, BuilderInfo, JobCounts, JobSpec, JobState, PackageRef,
+    ServerStatus,
 };
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+const SCHEMA_VERSION: i64 = 1;
+const DATABASE_FILE: &str = "state.db";
+
 /// The full persisted server state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub started_at: u64,
     pub build_status: String,
@@ -108,13 +122,35 @@ impl State {
     }
 }
 
+struct StoreInner {
+    conn: Connection,
+    /// Last state successfully committed to SQLite. Used to compute small
+    /// per-entity deltas instead of rewriting every row on every mutation.
+    last_saved: Option<State>,
+}
+
 /// Filesystem layout of a buildmaster instance.
 pub struct Store {
     pub packages_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub repository_dir: PathBuf,
     pub staging_dir: PathBuf,
-    state_file: PathBuf,
+    db_path: PathBuf,
+    inner: Mutex<StoreInner>,
+}
+
+trait DbResultExt<T> {
+    fn db(self) -> ikubuilder_core::Result<T>;
+}
+
+impl<T> DbResultExt<T> for rusqlite::Result<T> {
+    fn db(self) -> ikubuilder_core::Result<T> {
+        self.map_err(|error| ikubuilder_core::Error::msg(format!("state database error: {error}")))
+    }
+}
+
+fn lock_error() -> ikubuilder_core::Error {
+    ikubuilder_core::Error::msg("state database lock poisoned")
 }
 
 impl Store {
@@ -133,32 +169,66 @@ impl Store {
         ] {
             fs::create_dir_all(directory).map_err(ikubuilder_core::Error::Io)?;
         }
+
+        let db_path = data_dir.join(DATABASE_FILE);
+        let conn = Connection::open(&db_path).db()?;
+        conn.busy_timeout(Duration::from_secs(5)).db()?;
+        // WAL lets readers proceed without blocking the writer and keeps the
+        // database consistent across crashes. FULL synchronous preserves the
+        // durability guarantee the old atomic file replacement provided.
+        let _journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .db()?;
+        conn.pragma_update(None, "synchronous", "FULL").db()?;
+        conn.pragma_update(None, "foreign_keys", "ON").db()?;
+        initialize_schema(&conn)?;
+
         Ok(Store {
-            state_file: data_dir.join("state.json"),
+            db_path,
             packages_dir,
             logs_dir,
             repository_dir,
             staging_dir,
+            inner: Mutex::new(StoreInner {
+                conn,
+                last_saved: None,
+            }),
         })
     }
 
+    pub fn database_path(&self) -> &Path {
+        &self.db_path
+    }
+
     pub fn load(&self) -> ikubuilder_core::Result<State> {
-        if !self.state_file.is_file() {
-            return Ok(State {
-                available: self.scan_available(),
-                ..State::default()
-            });
-        }
-        let contents = util::read_to_string(&self.state_file)?;
-        let mut state: State = serde_json::from_str(&contents)?;
+        let mut inner = self.inner.lock().map_err(|_| lock_error())?;
+
+        let persisted = load_state_from_conn(&inner.conn)?;
+        let mut state = persisted.clone();
         // Merge packages that appeared on disk while the server was down.
         state.available.extend(self.scan_available());
+        inner.last_saved = Some(persisted);
         Ok(state)
     }
 
     pub fn save(&self, state: &State) -> ikubuilder_core::Result<()> {
-        let contents = serde_json::to_vec_pretty(state)?;
-        util::write_atomic(&self.state_file, contents)
+        let mut inner = self.inner.lock().map_err(|_| lock_error())?;
+        let mut baseline = match inner.last_saved.take() {
+            Some(baseline) => baseline,
+            None => load_state_from_conn(&inner.conn)?,
+        };
+        let delta = compute_delta(&baseline, state);
+        match write_delta(&mut inner.conn, &delta, state) {
+            Ok(()) => {
+                apply_delta(&mut baseline, delta, state);
+                inner.last_saved = Some(baseline);
+                Ok(())
+            }
+            Err(error) => {
+                inner.last_saved = Some(baseline);
+                Err(error)
+            }
+        }
     }
 
     /// Scan the packages directory for versioned package names.
@@ -298,13 +368,803 @@ impl Store {
     }
 }
 
-fn validate_artifact_name(name: &str) -> ikubuilder_core::Result<()> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name == "."
-        || name == ".."
+fn initialize_schema(conn: &Connection) -> ikubuilder_core::Result<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .db()?;
+    if version > SCHEMA_VERSION {
+        return Err(ikubuilder_core::Error::msg(format!(
+            "state database schema version {} is newer than supported version {}",
+            version, SCHEMA_VERSION
+        )));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS server_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            started_at INTEGER NOT NULL,
+            build_status TEXT NOT NULL,
+            ports_tree_head TEXT NOT NULL,
+            ports_tree_origin TEXT NOT NULL,
+            processed_revision TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS builders (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL UNIQUE,
+            hostname TEXT NOT NULL,
+            architecture TEXT NOT NULL,
+            target_architecture TEXT NOT NULL,
+            secondary_architectures TEXT NOT NULL,
+            capacity INTEGER NOT NULL,
+            labels TEXT NOT NULL,
+            registered_at INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            current_job TEXT,
+            completed_jobs INTEGER NOT NULL,
+            failed_jobs INTEGER NOT NULL,
+            generation INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY NOT NULL,
+            port_id TEXT NOT NULL,
+            port_name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            category TEXT NOT NULL,
+            recipe_path TEXT NOT NULL,
+            target_architecture TEXT NOT NULL,
+            secondary_architecture TEXT,
+            tree_revision TEXT,
+            state TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            started_at INTEGER,
+            finished_at INTEGER,
+            assigned_to TEXT,
+            attempts INTEGER NOT NULL,
+            error TEXT,
+            log_lines INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
+        CREATE INDEX IF NOT EXISTS idx_jobs_port_id ON jobs(port_id);
+        CREATE INDEX IF NOT EXISTS idx_jobs_assigned_to ON jobs(assigned_to);
+        CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
+
+        CREATE TABLE IF NOT EXISTS job_artifacts (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            versioned_name TEXT NOT NULL,
+            hpkg_name TEXT NOT NULL,
+            architecture TEXT NOT NULL,
+            extension TEXT NOT NULL,
+            PRIMARY KEY (job_id, position)
+        );
+
+        CREATE TABLE IF NOT EXISTS job_dependencies (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            versioned_name TEXT NOT NULL,
+            hpkg_name TEXT NOT NULL,
+            present INTEGER NOT NULL,
+            PRIMARY KEY (job_id, position)
+        );
+
+        CREATE TABLE IF NOT EXISTS job_produces (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            versioned_name TEXT NOT NULL,
+            PRIMARY KEY (job_id, position)
+        );
+
+        CREATE TABLE IF NOT EXISTS job_missing (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            versioned_name TEXT NOT NULL,
+            PRIMARY KEY (job_id, position)
+        );
+
+        CREATE TABLE IF NOT EXISTS job_present (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            versioned_name TEXT NOT NULL,
+            PRIMARY KEY (job_id, position)
+        );
+
+        CREATE TABLE IF NOT EXISTS runs (
+            id TEXT PRIMARY KEY NOT NULL,
+            mode TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            sequence INTEGER NOT NULL,
+            finished_at INTEGER,
+            revision TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS run_jobs (
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            job_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (run_id, position)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_run_jobs_job_id ON run_jobs(job_id);
+
+        CREATE TABLE IF NOT EXISTS available (
+            name TEXT PRIMARY KEY NOT NULL
+        ) WITHOUT ROWID;
+        ",
+    )
+    .db()?;
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| ikubuilder_core::Error::msg(format!("state database error: {e}")))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .db()?;
+    tx.commit().db()?;
+    Ok(())
+}
+
+fn load_state_from_conn(conn: &Connection) -> ikubuilder_core::Result<State> {
+    let meta: Option<(i64, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT started_at, build_status, ports_tree_head, ports_tree_origin, \
+             processed_revision FROM server_state WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .db()?;
+
+    let mut state = match meta {
+        Some((started_at, build_status, head, origin, processed_revision)) => State {
+            started_at: started_at as u64,
+            build_status,
+            ports_tree_head: head,
+            ports_tree_origin: origin,
+            processed_revision,
+            ..State::default()
+        },
+        None => State::default(),
+    };
+
+    state.builders = load_builders(conn)?;
+    state.jobs = load_jobs(conn)?;
+    state.runs = load_runs(conn)?;
+    state.available = load_available(conn)?;
+    Ok(state)
+}
+
+fn parse_uuid(value: &str, context: &str) -> ikubuilder_core::Result<Uuid> {
+    Uuid::parse_str(value).map_err(|error| {
+        ikubuilder_core::Error::msg(format!(
+            "invalid UUID '{}' for {} in state database: {}",
+            value, context, error
+        ))
+    })
+}
+
+fn enum_from_db<T: DeserializeOwned>(value: &str, context: &str) -> ikubuilder_core::Result<T> {
+    serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|error| {
+        ikubuilder_core::Error::msg(format!(
+            "invalid {} '{}' in state database: {}",
+            context, value, error
+        ))
+    })
+}
+
+fn enum_to_db<T: Serialize>(value: &T) -> ikubuilder_core::Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(value) => Ok(value),
+        other => Err(ikubuilder_core::Error::msg(format!(
+            "expected enum serialized as string, got {}",
+            other
+        ))),
+    }
+}
+
+fn load_builders(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuilderInfo>> {
+    let mut builders = BTreeMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, hostname, architecture, target_architecture, \
+             secondary_architectures, capacity, labels, registered_at, last_seen, \
+             state, current_job, completed_jobs, failed_jobs, generation \
+             FROM builders",
+        )
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let id: String = row.get(0).db()?;
+        let id = parse_uuid(&id, "builder id")?;
+        let secondary: String = row.get(5).db()?;
+        let labels: String = row.get(7).db()?;
+        let state: String = row.get(10).db()?;
+        let current_job: Option<String> = row.get(11).db()?;
+        let builder = BuilderInfo {
+            id,
+            name: row.get(1).db()?,
+            hostname: row.get(2).db()?,
+            architecture: row.get(3).db()?,
+            target_architecture: row.get(4).db()?,
+            secondary_architectures: serde_json::from_str(&secondary)?,
+            capacity: row.get::<_, i64>(6).db()? as u32,
+            labels: serde_json::from_str(&labels)?,
+            registered_at: row.get::<_, i64>(8).db()? as u64,
+            last_seen: row.get::<_, i64>(9).db()? as u64,
+            state: enum_from_db(&state, "builder state")?,
+            current_job: current_job
+                .as_deref()
+                .map(|value| parse_uuid(value, "builder current job"))
+                .transpose()?,
+            completed_jobs: row.get::<_, i64>(12).db()? as u64,
+            failed_jobs: row.get::<_, i64>(13).db()? as u64,
+            generation: row.get::<_, i64>(14).db()? as u64,
+        };
+        builders.insert(id, builder);
+    }
+    Ok(builders)
+}
+
+fn load_jobs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildJob>> {
+    let artifacts = load_job_artifacts(conn)?;
+    let dependencies = load_job_dependencies(conn)?;
+    let produces = load_string_lists(conn, "job_produces")?;
+    let missing = load_string_lists(conn, "job_missing")?;
+    let present = load_string_lists(conn, "job_present")?;
+
+    let mut jobs = BTreeMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, port_id, port_name, version, revision, category, recipe_path, \
+             target_architecture, secondary_architecture, tree_revision, state, \
+             created_at, updated_at, started_at, finished_at, assigned_to, attempts, \
+             error, log_lines FROM jobs",
+        )
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let id_text: String = row.get(0).db()?;
+        let id = parse_uuid(&id_text, "job id")?;
+        let state_text: String = row.get(10).db()?;
+        let assigned_to: Option<String> = row.get(15).db()?;
+        let spec = JobSpec {
+            port_id: row.get(1).db()?,
+            port_name: row.get(2).db()?,
+            version: row.get(3).db()?,
+            revision: row.get::<_, i64>(4).db()? as u32,
+            category: row.get(5).db()?,
+            recipe_path: row.get(6).db()?,
+            target_architecture: row.get(7).db()?,
+            secondary_architecture: row.get(8).db()?,
+            tree_revision: row.get(9).db()?,
+            artifacts: artifacts.get(&id).cloned().unwrap_or_default(),
+            dependencies: dependencies.get(&id).cloned().unwrap_or_default(),
+            produces: produces.get(&id).cloned().unwrap_or_default(),
+            missing: missing.get(&id).cloned().unwrap_or_default(),
+            present: present.get(&id).cloned().unwrap_or_default(),
+        };
+        let job = BuildJob {
+            id,
+            spec,
+            state: enum_from_db(&state_text, "job state")?,
+            created_at: row.get::<_, i64>(11).db()? as u64,
+            updated_at: row.get::<_, i64>(12).db()? as u64,
+            started_at: row.get::<_, Option<i64>>(13).db()?.map(|v| v as u64),
+            finished_at: row.get::<_, Option<i64>>(14).db()?.map(|v| v as u64),
+            assigned_to: assigned_to
+                .as_deref()
+                .map(|value| parse_uuid(value, "job assigned builder"))
+                .transpose()?,
+            attempts: row.get::<_, i64>(16).db()? as u32,
+            error: row.get(17).db()?,
+            log_lines: row.get::<_, i64>(18).db()? as u64,
+        };
+        jobs.insert(id, job);
+    }
+    Ok(jobs)
+}
+
+fn load_job_artifacts(
+    conn: &Connection,
+) -> ikubuilder_core::Result<HashMap<Uuid, Vec<ArtifactSpec>>> {
+    let mut result: HashMap<Uuid, Vec<ArtifactSpec>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT job_id, name, version, versioned_name, hpkg_name, architecture, \
+             extension FROM job_artifacts ORDER BY job_id, position",
+        )
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let job_id: String = row.get(0).db()?;
+        let job_id = parse_uuid(&job_id, "artifact job id")?;
+        result.entry(job_id).or_default().push(ArtifactSpec {
+            name: row.get(1).db()?,
+            version: row.get(2).db()?,
+            versioned_name: row.get(3).db()?,
+            hpkg_name: row.get(4).db()?,
+            architecture: row.get(5).db()?,
+            extension: row.get(6).db()?,
+        });
+    }
+    Ok(result)
+}
+
+fn load_job_dependencies(
+    conn: &Connection,
+) -> ikubuilder_core::Result<HashMap<Uuid, Vec<PackageRef>>> {
+    let mut result: HashMap<Uuid, Vec<PackageRef>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT job_id, versioned_name, hpkg_name, present \
+             FROM job_dependencies ORDER BY job_id, position",
+        )
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let job_id: String = row.get(0).db()?;
+        let job_id = parse_uuid(&job_id, "dependency job id")?;
+        result.entry(job_id).or_default().push(PackageRef {
+            versioned_name: row.get(1).db()?,
+            hpkg_name: row.get(2).db()?,
+            present: row.get::<_, i64>(3).db()? != 0,
+        });
+    }
+    Ok(result)
+}
+
+fn load_string_lists(
+    conn: &Connection,
+    table: &str,
+) -> ikubuilder_core::Result<HashMap<Uuid, Vec<String>>> {
+    let mut result: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let sql = format!(
+        "SELECT job_id, versioned_name FROM {} ORDER BY job_id, position",
+        table
+    );
+    let mut stmt = conn.prepare(&sql).db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let job_id: String = row.get(0).db()?;
+        let job_id = parse_uuid(&job_id, "package list job id")?;
+        result.entry(job_id).or_default().push(row.get(1).db()?);
+    }
+    Ok(result)
+}
+
+fn load_runs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildRun>> {
+    let mut run_jobs: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     {
+        let mut stmt = conn
+            .prepare("SELECT run_id, job_id FROM run_jobs ORDER BY run_id, position")
+            .db()?;
+        let mut rows = stmt.query([]).db()?;
+        while let Some(row) = rows.next().db()? {
+            let run_id: String = row.get(0).db()?;
+            let job_id: String = row.get(1).db()?;
+            let run_id = parse_uuid(&run_id, "run id")?;
+            let job_id = parse_uuid(&job_id, "run job id")?;
+            run_jobs.entry(run_id).or_default().push(job_id);
+        }
+    }
+
+    let mut runs = BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT id, mode, created_at, sequence, finished_at, revision FROM runs")
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let id_text: String = row.get(0).db()?;
+        let id = parse_uuid(&id_text, "run id")?;
+        let mode_text: String = row.get(1).db()?;
+        let run = BuildRun {
+            id,
+            mode: enum_from_db(&mode_text, "run mode")?,
+            created_at: row.get::<_, i64>(2).db()? as u64,
+            sequence: row.get::<_, i64>(3).db()? as u64,
+            finished_at: row.get::<_, Option<i64>>(4).db()?.map(|v| v as u64),
+            revision: row.get(5).db()?,
+            job_ids: run_jobs.remove(&id).unwrap_or_default(),
+        };
+        runs.insert(id, run);
+    }
+    Ok(runs)
+}
+
+fn load_available(conn: &Connection) -> ikubuilder_core::Result<BTreeSet<String>> {
+    let mut available = BTreeSet::new();
+    let mut stmt = conn.prepare("SELECT name FROM available").db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        available.insert(row.get(0).db()?);
+    }
+    Ok(available)
+}
+
+#[derive(Default)]
+struct Delta {
+    builders_upsert: Vec<BuilderInfo>,
+    builders_remove: Vec<Uuid>,
+    jobs_upsert: Vec<BuildJob>,
+    jobs_remove: Vec<Uuid>,
+    runs_upsert: Vec<BuildRun>,
+    runs_remove: Vec<Uuid>,
+    available_added: Vec<String>,
+    available_removed: Vec<String>,
+}
+
+fn compute_delta(old: &State, new: &State) -> Delta {
+    let mut delta = Delta::default();
+    for (id, builder) in &new.builders {
+        if old.builders.get(id) != Some(builder) {
+            delta.builders_upsert.push(builder.clone());
+        }
+    }
+    for id in old.builders.keys() {
+        if !new.builders.contains_key(id) {
+            delta.builders_remove.push(*id);
+        }
+    }
+    for (id, job) in &new.jobs {
+        if old.jobs.get(id) != Some(job) {
+            delta.jobs_upsert.push(job.clone());
+        }
+    }
+    for id in old.jobs.keys() {
+        if !new.jobs.contains_key(id) {
+            delta.jobs_remove.push(*id);
+        }
+    }
+    for (id, run) in &new.runs {
+        if old.runs.get(id) != Some(run) {
+            delta.runs_upsert.push(run.clone());
+        }
+    }
+    for id in old.runs.keys() {
+        if !new.runs.contains_key(id) {
+            delta.runs_remove.push(*id);
+        }
+    }
+    for name in &new.available {
+        if !old.available.contains(name) {
+            delta.available_added.push(name.clone());
+        }
+    }
+    for name in &old.available {
+        if !new.available.contains(name) {
+            delta.available_removed.push(name.clone());
+        }
+    }
+    delta
+}
+
+fn apply_delta(old: &mut State, delta: Delta, new: &State) {
+    old.started_at = new.started_at;
+    old.build_status = new.build_status.clone();
+    old.ports_tree_head = new.ports_tree_head.clone();
+    old.ports_tree_origin = new.ports_tree_origin.clone();
+    old.processed_revision = new.processed_revision.clone();
+
+    for builder in delta.builders_upsert {
+        old.builders.insert(builder.id, builder);
+    }
+    for id in delta.builders_remove {
+        old.builders.remove(&id);
+    }
+    for job in delta.jobs_upsert {
+        old.jobs.insert(job.id, job);
+    }
+    for id in delta.jobs_remove {
+        old.jobs.remove(&id);
+    }
+    for run in delta.runs_upsert {
+        old.runs.insert(run.id, run);
+    }
+    for id in delta.runs_remove {
+        old.runs.remove(&id);
+    }
+    old.available.extend(delta.available_added);
+    for name in delta.available_removed {
+        old.available.remove(&name);
+    }
+}
+
+fn write_delta(conn: &mut Connection, delta: &Delta, state: &State) -> ikubuilder_core::Result<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .db()?;
+
+    tx.execute(
+        "INSERT INTO server_state (id, started_at, build_status, ports_tree_head, \
+         ports_tree_origin, processed_revision) VALUES (1, ?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(id) DO UPDATE SET started_at = excluded.started_at, \
+         build_status = excluded.build_status, ports_tree_head = excluded.ports_tree_head, \
+         ports_tree_origin = excluded.ports_tree_origin, \
+         processed_revision = excluded.processed_revision",
+        params![
+            state.started_at as i64,
+            state.build_status,
+            state.ports_tree_head,
+            state.ports_tree_origin,
+            state.processed_revision,
+        ],
+    )
+    .db()?;
+
+    for id in &delta.builders_remove {
+        tx.execute(
+            "DELETE FROM builders WHERE id = ?1",
+            params![id.to_string()],
+        )
+        .db()?;
+    }
+    for builder in &delta.builders_upsert {
+        upsert_builder(&tx, builder)?;
+    }
+
+    for id in &delta.jobs_remove {
+        tx.execute("DELETE FROM jobs WHERE id = ?1", params![id.to_string()])
+            .db()?;
+    }
+    for job in &delta.jobs_upsert {
+        upsert_job(&tx, job)?;
+    }
+
+    for id in &delta.runs_remove {
+        tx.execute("DELETE FROM runs WHERE id = ?1", params![id.to_string()])
+            .db()?;
+    }
+    for run in &delta.runs_upsert {
+        upsert_run(&tx, run)?;
+    }
+
+    {
+        let mut insert = tx
+            .prepare_cached("INSERT OR IGNORE INTO available (name) VALUES (?1)")
+            .db()?;
+        for name in &delta.available_added {
+            insert.execute(params![name]).db()?;
+        }
+    }
+    {
+        let mut delete = tx
+            .prepare_cached("DELETE FROM available WHERE name = ?1")
+            .db()?;
+        for name in &delta.available_removed {
+            delete.execute(params![name]).db()?;
+        }
+    }
+
+    tx.commit().db()?;
+    Ok(())
+}
+
+fn upsert_builder(conn: &Connection, builder: &BuilderInfo) -> ikubuilder_core::Result<()> {
+    let secondary = serde_json::to_string(&builder.secondary_architectures)?;
+    let labels = serde_json::to_string(&builder.labels)?;
+    let state = enum_to_db(&builder.state)?;
+    conn.prepare_cached(
+        "INSERT INTO builders (id, name, hostname, architecture, target_architecture, \
+         secondary_architectures, capacity, labels, registered_at, last_seen, state, \
+         current_job, completed_jobs, failed_jobs, generation) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, \
+         hostname = excluded.hostname, architecture = excluded.architecture, \
+         target_architecture = excluded.target_architecture, \
+         secondary_architectures = excluded.secondary_architectures, \
+         capacity = excluded.capacity, labels = excluded.labels, \
+         registered_at = excluded.registered_at, last_seen = excluded.last_seen, \
+         state = excluded.state, current_job = excluded.current_job, \
+         completed_jobs = excluded.completed_jobs, failed_jobs = excluded.failed_jobs, \
+         generation = excluded.generation",
+    )
+    .db()?
+    .execute(params![
+        builder.id.to_string(),
+        builder.name,
+        builder.hostname,
+        builder.architecture,
+        builder.target_architecture,
+        secondary,
+        builder.capacity as i64,
+        labels,
+        builder.registered_at as i64,
+        builder.last_seen as i64,
+        state,
+        builder.current_job.map(|id| id.to_string()),
+        builder.completed_jobs as i64,
+        builder.failed_jobs as i64,
+        builder.generation as i64,
+    ])
+    .db()?;
+    Ok(())
+}
+
+fn upsert_job(conn: &Connection, job: &BuildJob) -> ikubuilder_core::Result<()> {
+    let job_id = job.id.to_string();
+    conn.prepare_cached("DELETE FROM job_artifacts WHERE job_id = ?1")
+        .db()?
+        .execute(params![job_id])
+        .db()?;
+    conn.prepare_cached("DELETE FROM job_dependencies WHERE job_id = ?1")
+        .db()?
+        .execute(params![job_id])
+        .db()?;
+    conn.prepare_cached("DELETE FROM job_produces WHERE job_id = ?1")
+        .db()?
+        .execute(params![job_id])
+        .db()?;
+    conn.prepare_cached("DELETE FROM job_missing WHERE job_id = ?1")
+        .db()?
+        .execute(params![job_id])
+        .db()?;
+    conn.prepare_cached("DELETE FROM job_present WHERE job_id = ?1")
+        .db()?
+        .execute(params![job_id])
+        .db()?;
+
+    let state = enum_to_db(&job.state)?;
+    conn.prepare_cached(
+        "INSERT INTO jobs (id, port_id, port_name, version, revision, category, \
+         recipe_path, target_architecture, secondary_architecture, tree_revision, \
+         state, created_at, updated_at, started_at, finished_at, assigned_to, \
+         attempts, error, log_lines) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+         ?15, ?16, ?17, ?18, ?19) \
+         ON CONFLICT(id) DO UPDATE SET port_id = excluded.port_id, \
+         port_name = excluded.port_name, version = excluded.version, \
+         revision = excluded.revision, category = excluded.category, \
+         recipe_path = excluded.recipe_path, \
+         target_architecture = excluded.target_architecture, \
+         secondary_architecture = excluded.secondary_architecture, \
+         tree_revision = excluded.tree_revision, state = excluded.state, \
+         created_at = excluded.created_at, updated_at = excluded.updated_at, \
+         started_at = excluded.started_at, finished_at = excluded.finished_at, \
+         assigned_to = excluded.assigned_to, attempts = excluded.attempts, \
+         error = excluded.error, log_lines = excluded.log_lines",
+    )
+    .db()?
+    .execute(params![
+        job_id,
+        job.spec.port_id,
+        job.spec.port_name,
+        job.spec.version,
+        job.spec.revision as i64,
+        job.spec.category,
+        job.spec.recipe_path,
+        job.spec.target_architecture,
+        job.spec.secondary_architecture,
+        job.spec.tree_revision,
+        state,
+        job.created_at as i64,
+        job.updated_at as i64,
+        job.started_at.map(|v| v as i64),
+        job.finished_at.map(|v| v as i64),
+        job.assigned_to.map(|id| id.to_string()),
+        job.attempts as i64,
+        job.error,
+        job.log_lines as i64,
+    ])
+    .db()?;
+
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO job_artifacts (job_id, position, name, version, \
+                 versioned_name, hpkg_name, architecture, extension) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .db()?;
+        for (position, artifact) in job.spec.artifacts.iter().enumerate() {
+            stmt.execute(params![
+                job_id,
+                position as i64,
+                artifact.name,
+                artifact.version,
+                artifact.versioned_name,
+                artifact.hpkg_name,
+                artifact.architecture,
+                artifact.extension,
+            ])
+            .db()?;
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO job_dependencies (job_id, position, versioned_name, \
+                 hpkg_name, present) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .db()?;
+        for (position, dependency) in job.spec.dependencies.iter().enumerate() {
+            stmt.execute(params![
+                job_id,
+                position as i64,
+                dependency.versioned_name,
+                dependency.hpkg_name,
+                if dependency.present { 1_i64 } else { 0_i64 },
+            ])
+            .db()?;
+        }
+    }
+    insert_string_list(conn, "job_produces", &job_id, &job.spec.produces)?;
+    insert_string_list(conn, "job_missing", &job_id, &job.spec.missing)?;
+    insert_string_list(conn, "job_present", &job_id, &job.spec.present)?;
+    Ok(())
+}
+
+fn insert_string_list(
+    conn: &Connection,
+    table: &str,
+    job_id: &str,
+    values: &[String],
+) -> ikubuilder_core::Result<()> {
+    let sql = format!(
+        "INSERT INTO {} (job_id, position, versioned_name) VALUES (?1, ?2, ?3)",
+        table
+    );
+    let mut stmt = conn.prepare_cached(&sql).db()?;
+    for (position, value) in values.iter().enumerate() {
+        stmt.execute(params![job_id, position as i64, value]).db()?;
+    }
+    Ok(())
+}
+
+fn upsert_run(conn: &Connection, run: &BuildRun) -> ikubuilder_core::Result<()> {
+    let run_id = run.id.to_string();
+    conn.prepare_cached("DELETE FROM run_jobs WHERE run_id = ?1")
+        .db()?
+        .execute(params![run_id])
+        .db()?;
+    let mode = enum_to_db(&run.mode)?;
+    conn.prepare_cached(
+        "INSERT INTO runs (id, mode, created_at, sequence, finished_at, revision) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(id) DO UPDATE SET mode = excluded.mode, \
+         created_at = excluded.created_at, sequence = excluded.sequence, \
+         finished_at = excluded.finished_at, revision = excluded.revision",
+    )
+    .db()?
+    .execute(params![
+        run_id,
+        mode,
+        run.created_at as i64,
+        run.sequence as i64,
+        run.finished_at.map(|v| v as i64),
+        run.revision,
+    ])
+    .db()?;
+
+    let mut stmt = conn
+        .prepare_cached("INSERT INTO run_jobs (run_id, job_id, position) VALUES (?1, ?2, ?3)")
+        .db()?;
+    for (position, job_id) in run.job_ids.iter().enumerate() {
+        stmt.execute(params![run_id, job_id.to_string(), position as i64])
+            .db()?;
+    }
+    Ok(())
+}
+
+fn validate_artifact_name(name: &str) -> ikubuilder_core::Result<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Err(ikubuilder_core::Error::msg(format!(
             "invalid artifact name '{}'",
             name
@@ -316,28 +1176,170 @@ fn validate_artifact_name(name: &str) -> ikubuilder_core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ikubuilder_protocol::{BuilderState, EnqueueMode, JobSpec, PackageRef};
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-state-test-{}",
+            Uuid::new_v4()
+        ))
+    }
 
     #[test]
     fn scan_available_tracks_package_revision() {
-        let dir = std::env::temp_dir().join(format!(
-            "ikubuilder-buildmaster-state-test-{}",
-            Uuid::new_v4()
-        ));
+        let dir = temp_dir();
         let store = Store::open(&dir).expect("open test store");
         fs::write(store.packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
-        fs::write(
-            store
-                .packages_dir
-                .join("foo-1.2-4-x86_64.hpkg"),
-            b"hpkg",
-        )
-        .unwrap();
+        fs::write(store.packages_dir.join("foo-1.2-4-x86_64.hpkg"), b"hpkg").unwrap();
 
         let available = store.scan_available();
         assert!(available.contains("foo-1.2-3"));
         assert!(available.contains("foo-1.2-4"));
         assert!(!available.contains("foo-1.2"));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn sample_state() -> State {
+        let builder_id = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let job = BuildJob {
+            id: job_id,
+            spec: JobSpec {
+                port_id: "foo-1.2-3".to_string(),
+                port_name: "foo".to_string(),
+                version: "1.2".to_string(),
+                revision: 3,
+                category: "dev-libs".to_string(),
+                recipe_path: "dev-libs/foo/foo-1.2.recipe".to_string(),
+                target_architecture: "x86_64".to_string(),
+                secondary_architecture: Some("x86".to_string()),
+                tree_revision: Some("deadbeef".to_string()),
+                artifacts: vec![ArtifactSpec {
+                    name: "foo".to_string(),
+                    version: "1.2".to_string(),
+                    versioned_name: "foo-1.2-3".to_string(),
+                    hpkg_name: "foo-1.2-3-x86_64.hpkg".to_string(),
+                    architecture: "x86_64".to_string(),
+                    extension: String::new(),
+                }],
+                dependencies: vec![PackageRef {
+                    versioned_name: "bar-1.0-1".to_string(),
+                    hpkg_name: "bar-1.0-1-x86_64.hpkg".to_string(),
+                    present: true,
+                }],
+                produces: vec!["foo-1.2-3".to_string()],
+                missing: vec!["bar-1.0-1".to_string()],
+                present: vec!["baz-2.0-1".to_string()],
+            },
+            state: JobState::Running,
+            created_at: 10,
+            updated_at: 20,
+            started_at: Some(15),
+            finished_at: None,
+            assigned_to: Some(builder_id),
+            attempts: 2,
+            error: Some("warnings".to_string()),
+            log_lines: 42,
+        };
+        let builder = BuilderInfo {
+            id: builder_id,
+            name: "builder-1".to_string(),
+            hostname: "host".to_string(),
+            architecture: "x86_64".to_string(),
+            target_architecture: "x86_64".to_string(),
+            secondary_architectures: vec!["x86".to_string()],
+            capacity: 4,
+            labels: vec!["ssd".to_string()],
+            registered_at: 5,
+            last_seen: 25,
+            state: BuilderState::Busy,
+            current_job: Some(job_id),
+            completed_jobs: 7,
+            failed_jobs: 1,
+            generation: 3,
+        };
+        let run = BuildRun {
+            id: run_id,
+            mode: EnqueueMode::Ports,
+            created_at: 10,
+            sequence: 2,
+            finished_at: Some(30),
+            revision: Some("cafebabe".to_string()),
+            job_ids: vec![job_id],
+        };
+        let mut state = State {
+            started_at: 1,
+            build_status: "building".to_string(),
+            ports_tree_head: "head".to_string(),
+            ports_tree_origin: "origin".to_string(),
+            processed_revision: Some("rev".to_string()),
+            builders: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            available: BTreeSet::from(["baz-2.0-1".to_string(), "qux-1.0-1".to_string()]),
+        };
+        state.builders.insert(builder_id, builder);
+        state.jobs.insert(job_id, job);
+        state.runs.insert(run_id, run);
+        state
+    }
+
+    #[test]
+    fn state_roundtrips_through_sqlite() {
+        let dir = temp_dir();
+        let state = sample_state();
+        {
+            let store = Store::open(&dir).expect("open test store");
+            assert_eq!(store.database_path(), dir.join("state.db"));
+            store.save(&state).expect("save state");
+        }
+        {
+            let store = Store::open(&dir).expect("reopen test store");
+            let loaded = store.load().expect("load state");
+            assert_eq!(loaded, state);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incremental_updates_and_deletes_are_persisted() {
+        let dir = temp_dir();
+        let mut state = sample_state();
+        {
+            let store = Store::open(&dir).expect("open test store");
+            store.save(&state).expect("save state");
+
+            let job_id = *state.jobs.keys().next().unwrap();
+            let builder_id = *state.builders.keys().next().unwrap();
+            state.jobs.get_mut(&job_id).unwrap().state = JobState::Succeeded;
+            state.jobs.get_mut(&job_id).unwrap().spec.missing.clear();
+            state.available.insert("foo-1.2-3".to_string());
+            state.builders.get_mut(&builder_id).unwrap().state = BuilderState::Online;
+            state.builders.get_mut(&builder_id).unwrap().current_job = None;
+            state.processed_revision = None;
+            store.save(&state).expect("save updated state");
+        }
+        {
+            let store = Store::open(&dir).expect("reopen test store");
+            let mut loaded = store.load().expect("load updated state");
+            assert_eq!(loaded, state);
+            loaded.jobs.clear();
+            loaded.builders.clear();
+            loaded.runs.clear();
+            loaded.available.clear();
+            store.save(&loaded).expect("save deletions");
+        }
+        {
+            let store = Store::open(&dir).expect("reopen test store");
+            let loaded = store.load().expect("load after deletions");
+            assert!(loaded.jobs.is_empty());
+            assert!(loaded.builders.is_empty());
+            assert!(loaded.runs.is_empty());
+            assert!(loaded.available.is_empty());
+            assert_eq!(loaded.processed_revision, None);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

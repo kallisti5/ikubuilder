@@ -7,7 +7,7 @@
    that restarts a one-shot process.
 3. Keep the code modular and typed so behaviour is testable and predictable.
 4. Produce static binaries that can bootstrap on a new architecture without a
-   Python/OpenSSL/SQLite/CMake runtime.
+   Python/OpenSSL/CMake/external database runtime.
 
 ## Crate graph
 
@@ -201,13 +201,16 @@ platform-specific knowledge out of the planner.
 
 ## Static-binary constraints
 
-The dependency set was chosen to stay pure Rust where it matters:
+The dependency set was chosen to stay self-contained:
 
 * `ureq` (pinned to 3.5.x) uses `ring` rather than `aws-lc-rs`; 3.6 switched the
   default provider to a C/CMake build.
 * HTTP/TLS is rustls-based; no OpenSSL.
 * The server uses axum/tokio/hyper, all pure Rust.
-* State is JSON plus files; there is no SQLite/libpq dependency.
+* Buildmaster state is stored in a local SQLite database via `rusqlite` with the
+  bundled SQLite amalgamation; there is no external SQLite or libpq runtime
+  dependency. Static musl builds need a C compiler (`musl-gcc`) to compile the
+  bundled SQLite source.
 * Archive handling shells out to `tar`/`unzip`/`7za`/`lzip`, keeping compression
   crates out of the binary.
 
@@ -229,8 +232,11 @@ State {
 }
 ```
 
-Every mutation is persisted to `state.json` with an atomic write. Logs are
-append-only files per job; packages are files in `<data-dir>/packages`.
+State is persisted to `<data-dir>/state.db`, a normalized SQLite database in WAL
+mode. The in-memory `State` is compared with the last committed snapshot so each
+mutation writes only changed builders, jobs, runs and available packages in one
+transaction. Logs are append-only files per job; packages are files in
+`<data-dir>/packages`.
 
 ### Scheduling
 

@@ -65,14 +65,18 @@ configuration so that everything lives under `--data-dir`.
 
 ```
 <data-dir>/
-  state.json        persistent scheduler/builders/jobs/available state
+  state.db          SQLite database for scheduler/builders/jobs/available state
+  state.db-wal      SQLite write-ahead log (present while the server is running)
+  state.db-shm      SQLite shared-memory index (present while the server is running)
   logs/             <job-id>.log, append-only build logs
   packages/         uploaded .hpkg files (the canonical package store)
   repository/       dependency sidecars and (future) published repositories
 ```
 
-`state.json` is written atomically after every mutation. Logs and packages are
-plain files, so they are easy to back up or mount on shared storage.
+Scheduler state is stored in a normalized SQLite database with WAL mode enabled.
+Each mutation commits a transaction containing only the changed rows, so
+heartbeats, log chunks and job updates do not rewrite unrelated state. Logs and
+packages remain plain files, so they are easy to stream and back up.
 
 ## Registering builders
 
@@ -168,7 +172,7 @@ The server expires builders that have not heartbeat within
 `--max-attempts`, the job is marked **Failed** instead of being requeued.
 
 Jobs are never silently lost: a terminal state is visible in the dashboard and
-in `state.json`.
+in `state.db`.
 
 ## Security
 
@@ -190,12 +194,15 @@ in `state.json`.
 4. Start one agent per build slot.
 5. Enqueue `changed` from a timer or CI job, or `everything` for a full run.
 6. Watch `build_status`, counts and per-job logs in the dashboard.
-7. Back up `state.json`, `logs/` and `packages/`.
+7. Back up `state.db` (using `sqlite3 state.db ".backup backup.db"` or after
+   stopping the server), `logs/` and `packages/`.
 
 ## Static deployment
 
-`ikubuilder-buildmaster` is a static musl binary. It can run in a minimal
-container with only the tools it shells out to:
+`ikubuilder-buildmaster` is a static musl binary. SQLite is compiled in from the
+bundled `rusqlite` source, so building for musl needs a C compiler such as
+`musl-gcc`; the resulting binary has no external SQLite runtime dependency. It
+can run in a minimal container with only the tools it shells out to:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
