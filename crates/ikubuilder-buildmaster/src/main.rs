@@ -75,6 +75,12 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    if args.system_packages_directory.is_none() {
+        tracing::warn!(
+            "Warning: system-packages-directory is unspecified; only packages in the data directory will be treated as available"
+        );
+    }
+
     let token = match (&args.token, &args.token_file) {
         (Some(token), _) => Some(token.clone()),
         (None, Some(path)) => Some(
