@@ -616,20 +616,32 @@ pub fn apply_patches(
 
 /// Initialise the implicit git repository used for reliable patch handling.
 pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
-    if source_dir.join(".git").exists() {
-        return Ok(());
-    }
+    let env = git_environment(port);
+    ensure_git_repository_with_env(source_dir, &env)
+}
+
+fn ensure_git_repository_with_env(
+    source_dir: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
     if !util::command_available("git") {
         return Err(Error::msg("git is required for patch handling"));
     }
 
-    let env = git_environment(port);
+    if source_dir.join(".git").exists() {
+        // Git sources are unpacked with their upstream checkout intact. That
+        // repository will not have the implicit ORIGIN baseline tag, so record
+        // the pristine source state before patches are applied or reset.
+        ensure_patch_baseline(source_dir, env)?;
+        return Ok(());
+    }
+
     let mut init = Command::new("git");
     init.arg("init")
         .arg("-b")
         .arg("main")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
     util::run_capture(&mut init)?;
 
     let mut config = Command::new("git");
@@ -638,7 +650,7 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("gc.auto")
         .arg("0")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
     util::run_capture(&mut config)?;
 
     let mut symbolic = Command::new("git");
@@ -647,7 +659,7 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("HEAD")
         .arg("refs/heads/haikuport")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
     util::run_capture(&mut symbolic)?;
 
     let mut add = Command::new("git");
@@ -655,7 +667,7 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("-f")
         .arg(".")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
     util::run_capture(&mut add)?;
 
     let mut commit = Command::new("git");
@@ -665,7 +677,7 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("import")
         .arg("-q")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
     util::run_capture(&mut commit)?;
 
     let mut tag = Command::new("git");
@@ -673,7 +685,63 @@ pub fn ensure_git_repository(port: &Port, source_dir: &Path) -> Result<()> {
         .arg("--no-sign")
         .arg("ORIGIN")
         .current_dir(source_dir)
-        .envs(&env);
+        .envs(env);
+    util::run_capture(&mut tag)?;
+    Ok(())
+}
+
+/// Ensure an existing source checkout has an `ORIGIN` tag pointing at its
+/// pristine baseline. Existing implicit repositories already created by older
+/// builds have the tag and are left untouched.
+fn ensure_patch_baseline(source_dir: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    if git_output(
+        source_dir,
+        &["rev-parse", "--verify", "ORIGIN^{commit}"],
+        env,
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
+
+    if git_output(
+        source_dir,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        env,
+    )
+    .is_none()
+    {
+        return Err(Error::msg(format!(
+            "cannot record patch baseline in {}: git repository has no HEAD commit",
+            source_dir.display()
+        )));
+    }
+
+    // Preserve uncommitted source files in the baseline rather than allowing a
+    // later reset to discard them.
+    let mut status = Command::new("git");
+    status
+        .args(["status", "--porcelain"])
+        .current_dir(source_dir)
+        .envs(env);
+    let status = util::run_capture(&mut status)?;
+    if !status.stdout.trim().is_empty() {
+        let mut add = Command::new("git");
+        add.args(["add", "-A"]).current_dir(source_dir).envs(env);
+        util::run_capture(&mut add)?;
+
+        let mut commit = Command::new("git");
+        commit
+            .args(["commit", "-q", "-m", "source import"])
+            .current_dir(source_dir)
+            .envs(env);
+        util::run_capture(&mut commit)?;
+    }
+
+    let mut tag = Command::new("git");
+    tag.args(["tag", "--no-sign", "-f", "ORIGIN", "HEAD"])
+        .current_dir(source_dir)
+        .envs(env);
     util::run_capture(&mut tag)?;
     Ok(())
 }
@@ -879,5 +947,93 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "next"]);
         assert!(!patch_phase_tagged(path));
+    }
+
+    fn test_git_environment() -> BTreeMap<String, String> {
+        let mut env = safe_git_environment();
+        for (key, value) in [
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@example.com"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@example.com"),
+        ] {
+            env.insert(key.to_string(), value.to_string());
+        }
+        env
+    }
+
+    fn run_git(dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .envs(env)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn existing_git_checkout_gets_origin_baseline() {
+        if !util::command_available("git") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let env = test_git_environment();
+        fs::write(path.join("file"), b"upstream").expect("write source file");
+        run_git(path, &env, &["init"]);
+        run_git(path, &env, &["add", "-A"]);
+        run_git(path, &env, &["commit", "-q", "-m", "upstream"]);
+        let baseline = run_git(path, &env, &["rev-parse", "HEAD"]);
+        assert!(
+            git_output(path, &["rev-parse", "--verify", "ORIGIN^{commit}"], &env).is_none()
+        );
+
+        ensure_git_repository_with_env(path, &env).expect("create patch baseline");
+
+        assert_eq!(
+            git_output(path, &["rev-parse", "--verify", "ORIGIN^{commit}"], &env).as_deref(),
+            Some(baseline.as_str())
+        );
+
+        // Simulate a committed local patch, then reset the way apply_patches
+        // does before reapplying the patch set.
+        fs::write(path.join("file"), b"patched").expect("write patched file");
+        run_git(path, &env, &["add", "-A"]);
+        run_git(path, &env, &["commit", "-q", "-m", "local patch"]);
+        reset_git(path).expect("reset to baseline");
+        assert_eq!(
+            fs::read_to_string(path.join("file")).expect("read source file"),
+            "upstream"
+        );
+    }
+
+    #[test]
+    fn existing_git_baseline_preserves_uncommitted_files() {
+        if !util::command_available("git") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let env = test_git_environment();
+        fs::write(path.join("tracked"), b"tracked").expect("write tracked file");
+        run_git(path, &env, &["init"]);
+        run_git(path, &env, &["add", "-A"]);
+        run_git(path, &env, &["commit", "-q", "-m", "upstream"]);
+        fs::write(path.join("extra"), b"uncommitted").expect("write untracked file");
+
+        ensure_git_repository_with_env(path, &env).expect("create patch baseline");
+        reset_git(path).expect("reset to baseline");
+
+        assert_eq!(
+            fs::read_to_string(path.join("extra")).expect("read untracked file"),
+            "uncommitted"
+        );
     }
 }
