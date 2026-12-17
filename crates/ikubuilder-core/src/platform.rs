@@ -101,6 +101,15 @@ impl Platform {
 
     /// Resolve a `finddir`-style constant.
     pub fn find_directory(&self, which: &str) -> Result<PathBuf> {
+        // A buildmaster-supplied package set overrides the host's package
+        // directory on every platform, including Haiku builders that sync a
+        // pinned set from the server.
+        if which == "B_SYSTEM_PACKAGES_DIRECTORY" {
+            if let Some(directory) = &self.system_packages_directory {
+                return Ok(directory.clone());
+            }
+        }
+
         if self.kind == PlatformKind::Haiku {
             let output = crate::util::run_capture(Command::new("/bin/finddir").arg(which))
                 .with_context(|| format!("finddir {}", which))?;
@@ -110,10 +119,7 @@ impl Platform {
         Ok(match which {
             "B_PACKAGE_LINKS_DIRECTORY" => PathBuf::from("/packages"),
             "B_SYSTEM_DIRECTORY" => PathBuf::from("/boot/system"),
-            "B_SYSTEM_PACKAGES_DIRECTORY" => self
-                .system_packages_directory
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("/boot/system/packages")),
+            "B_SYSTEM_PACKAGES_DIRECTORY" => PathBuf::from("/boot/system/packages"),
             other => return Err(Error::Unsupported(format!("finddir {}", other))),
         })
     }
@@ -320,4 +326,48 @@ fn detect_machine_triple(architecture: &Arch) -> String {
 /// List of architectures that can be used as targets.
 pub fn known_architectures() -> &'static [&'static str] {
     KNOWN_ARCHITECTURES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_packages_directory_overrides_host_finddir_on_haiku() {
+        let synced = PathBuf::from("/boot/home/builder-work/system-packages/x86_64");
+        let platform = Platform {
+            kind: PlatformKind::Haiku,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: Some(synced.clone()),
+        };
+
+        assert_eq!(
+            platform
+                .find_directory("B_SYSTEM_PACKAGES_DIRECTORY")
+                .unwrap(),
+            synced
+        );
+    }
+
+    #[test]
+    fn unix_platform_defaults_to_boot_system_packages() {
+        let platform = Platform {
+            kind: PlatformKind::Unix,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+
+        assert_eq!(
+            platform
+                .find_directory("B_SYSTEM_PACKAGES_DIRECTORY")
+                .unwrap(),
+            PathBuf::from("/boot/system/packages")
+        );
+    }
 }
