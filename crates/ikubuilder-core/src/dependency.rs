@@ -485,7 +485,6 @@ impl<'a> BuildGraph<'a> {
         let produces = port
             .packages
             .iter()
-            .filter(|package| !package.is_source())
             .map(PackageArtifact::from_package)
             .collect();
 
@@ -953,6 +952,79 @@ mod tests {
 
         let found = index.find(&expression("foo >= 1.0")).unwrap();
         assert!(found.present);
+    }
+
+    #[test]
+    fn build_plan_includes_synthesized_source_packages() {
+        use crate::architecture::Arch;
+        use crate::config::Config;
+        use crate::platform::{Platform, PlatformKind};
+        use crate::port::PortOptions;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let tree = temp.path().join("tree");
+        let port_dir = tree.join("dev-libs/foo");
+        std::fs::create_dir_all(&port_dir).expect("create port dir");
+        std::fs::write(
+            port_dir.join("foo-1.0.recipe"),
+            r#"
+SUMMARY="Small example library package"
+DESCRIPTION="Small example library package description"
+HOMEPAGE="https://example.com/foo"
+COPYRIGHT="2026 Test"
+LICENSE="MIT"
+REVISION="1"
+ARCHITECTURES="x86_64"
+PROVIDES="foo = 1.0"
+SOURCE_URI="https://example.com/foo-1.0.tar.gz"
+CHECKSUM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+"#,
+        )
+        .expect("write recipe");
+
+        let mut config = Config::for_builder(
+            tree,
+            temp.path().join("work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        config.create_source_packages = true;
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        let mut port = Port::new(
+            &config,
+            &platform,
+            PortOptions::default(),
+            "foo",
+            "1.0",
+            "dev-libs",
+            &port_dir,
+            None,
+            None,
+        );
+        port.parse().expect("parse recipe");
+
+        let graph = BuildGraph::new(
+            std::slice::from_ref(&port),
+            Vec::new(),
+            BTreeSet::new(),
+            platform.implicit_provides(true),
+        );
+        let plan = graph.resolve(&["foo-1.0".to_string()]).expect("plan");
+
+        assert!(plan[0]
+            .produces
+            .iter()
+            .any(|artifact| artifact.name == "foo_source" && artifact.extension == "source"));
     }
 
     #[test]

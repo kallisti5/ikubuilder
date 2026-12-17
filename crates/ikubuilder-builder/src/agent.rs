@@ -309,6 +309,12 @@ fn run_build(
     }
     download_dependencies(client, job, config, &platform, log)?;
 
+    // Produce exactly the package set the buildmaster planned for this job.
+    // In particular, source packages are optional in a local config, but the
+    // job specification decides whether the buildmaster expects one.
+    let mut config = config.clone();
+    configure_source_packages(&mut config, job);
+
     let repository = Repository::scan(
         config.clone(),
         platform.clone(),
@@ -345,6 +351,14 @@ fn run_build(
     };
     let outputs = build::build_port(&mut port, &options, &mut policy, |line| log.push(line))?;
     Ok(outputs)
+}
+
+fn configure_source_packages(config: &mut Config, job: &BuildJob) {
+    config.create_source_packages = job
+        .spec
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.extension == "source" || artifact.architecture == "source");
 }
 
 fn sync_ports_tree(tree: &Path, revision: Option<&str>, log: &mut LogForwarder) -> Result<()> {
@@ -709,5 +723,70 @@ impl HeartbeatMonitor {
 impl Drop for HeartbeatMonitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ikubuilder_protocol::{ArtifactSpec, JobSpec, JobState};
+
+    fn job_with_artifacts(artifacts: Vec<ArtifactSpec>) -> BuildJob {
+        BuildJob::new(
+            JobSpec {
+                port_id: "foo-1.0".to_string(),
+                port_name: "foo".to_string(),
+                version: "1.0".to_string(),
+                revision: 1,
+                category: "test".to_string(),
+                recipe_path: "test/foo/foo-1.0.recipe".to_string(),
+                target_architecture: "x86_64".to_string(),
+                secondary_architecture: None,
+                tree_revision: None,
+                artifacts,
+                dependencies: Vec::new(),
+                produces: Vec::new(),
+                missing: Vec::new(),
+                present: Vec::new(),
+            },
+            JobState::Assigned,
+            0,
+        )
+    }
+
+    fn artifact(name: &str, architecture: &str, extension: &str) -> ArtifactSpec {
+        ArtifactSpec {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            versioned_name: format!("{name}-1.0-1"),
+            hpkg_name: format!("{name}-1.0-1-{architecture}.hpkg"),
+            architecture: architecture.to_string(),
+            extension: extension.to_string(),
+        }
+    }
+
+    #[test]
+    fn source_package_generation_follows_job_artifacts() {
+        let mut config = Config::for_builder(
+            PathBuf::from("/tmp/tree"),
+            PathBuf::from("/tmp/work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        assert!(!config.create_source_packages);
+
+        let normal_job = job_with_artifacts(vec![artifact("foo", "x86_64", "")]);
+        configure_source_packages(&mut config, &normal_job);
+        assert!(!config.create_source_packages);
+
+        let source_job = job_with_artifacts(vec![
+            artifact("foo", "x86_64", ""),
+            artifact("foo_source", "source", "source"),
+        ]);
+        configure_source_packages(&mut config, &source_job);
+        assert!(config.create_source_packages);
     }
 }
