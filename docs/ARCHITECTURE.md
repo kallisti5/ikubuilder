@@ -147,9 +147,10 @@ directory (`sandbox.rs`):
   (`null`, `zero`, `full`, `random`, `urandom`, tty/ptmx/pt/tt, `console`,
   `dprintf`), keeping disks, graphics, input, USB and other host devices out of
   the build; otherwise it falls back to the unfiltered bind mount;
-* the activation set is computed by `Repository::activation_packages`: it starts
-  from build requirements, build prerequisites, runtime requirements and
-  scriptlet prerequisites, then recursively follows the runtime requirements of
+* the activation set is computed by `Repository::activation_packages`: every
+  package in the buildmaster-provided system package base is activated, then
+  build requirements, build prerequisites, runtime requirements and scriptlet
+  prerequisites are resolved, recursively following the runtime requirements of
   every selected package. Only on-disk packages are activated; an unavailable
   requirement is a hard error that stops the build before the sandbox starts.
   A previously built copy of the port itself is never used to satisfy its own
@@ -267,7 +268,8 @@ Builders are clients; the server is the only listener. The protocol is in
 | POST | `/api/v1/jobs/{id}/log` | append a log chunk |
 | PUT | `/api/v1/jobs/{id}/artifacts/{name}` | upload an `.hpkg` |
 | POST | `/api/v1/jobs/{id}/complete` | success/failure and metadata |
-| GET | `/api/v1/packages/{name}` | download a dependency |
+| GET | `/api/v1/system-packages` | list base system packages |
+| GET | `/api/v1/packages/{name}` | download a dependency or system package |
 | POST | `/api/v1/enqueue` | enqueue ports/everything/changed |
 | GET | `/api/v1/status` | dashboard/status snapshot |
 

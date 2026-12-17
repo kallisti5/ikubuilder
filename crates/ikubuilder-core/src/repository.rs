@@ -617,8 +617,12 @@ impl Repository {
         // Prefer the installed system copy when the same version is also
         // present in the package work directory.
         collect_hpkg_paths(&self.config.packages_path, &mut paths);
+        let mut system_base = BTreeSet::new();
         if let Some(system_directory) = &system_directory {
-            collect_hpkg_paths(system_directory, &mut paths);
+            let mut system_paths = BTreeMap::new();
+            collect_hpkg_paths(system_directory, &mut system_paths);
+            system_base.extend(system_paths.values().cloned());
+            paths.extend(system_paths);
         }
 
         // A previously built copy of the port itself must not satisfy its own
@@ -722,7 +726,9 @@ impl Repository {
         }
 
         let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut result: BTreeSet<PathBuf> = BTreeSet::new();
+        // Every package in the system package directory forms the base of the
+        // sandbox, even when a recipe does not explicitly require it.
+        let mut result: BTreeSet<PathBuf> = system_base;
         let mut missing: BTreeSet<String> = BTreeSet::new();
         while let Some((expression, skip_own, required_by)) = queue.pop_front() {
             if expression.name.is_empty() || (skip_own && own_names.contains(&expression.name)) {

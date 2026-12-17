@@ -94,6 +94,14 @@ async fn main() -> Result<()> {
 
     let data_dir = std::path::absolute(&args.data_dir)
         .with_context(|| format!("resolving data directory {}", args.data_dir.display()))?;
+    let system_packages_directory = args
+        .system_packages_directory
+        .as_ref()
+        .map(|path| {
+            std::path::absolute(path)
+                .with_context(|| format!("resolving system packages directory {}", path.display()))
+        })
+        .transpose()?;
     let store = std::sync::Arc::new(Store::open(&data_dir)?);
     tracing::debug!("using state database {}", store.database_path().display());
 
@@ -103,8 +111,8 @@ async fn main() -> Result<()> {
     config.packages_path = store.packages_dir.clone();
     config.repository_path = store.repository_dir.clone();
 
-    let platform = Platform::detect(&config, true)?
-        .with_system_packages_directory(args.system_packages_directory.clone());
+    let platform =
+        Platform::detect(&config, true)?.with_system_packages_directory(system_packages_directory);
     let repository = std::sync::Arc::new(Repository::scan(
         config,
         platform,

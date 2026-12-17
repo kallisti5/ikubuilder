@@ -14,7 +14,7 @@ use ikubuilder_core::util;
 use ikubuilder_protocol::{
     ApiError, ArtifactMeta, BuilderInfo, BuilderRegistration, ClaimRequest, ClaimResponse,
     EnqueueRequest, EnqueueResponse, Heartbeat, HeartbeatResponse, JobCompletion, LogChunk,
-    ServerStatus,
+    ServerStatus, SystemPackagesResponse,
 };
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -48,6 +48,7 @@ pub fn router(app: AppState) -> Router {
         .route("/api/v1/jobs/{id}/artifacts/{name}", put(upload_artifact))
         .route("/api/v1/packages/{name}", get(get_package))
         .route("/api/v1/jobs/{id}/complete", post(complete))
+        .route("/api/v1/system-packages", get(list_system_packages))
         .route("/api/v1/enqueue", post(enqueue))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(app)
@@ -236,17 +237,88 @@ async fn get_log(State(app): State<AppState>, Path(id): Path<Uuid>) -> String {
     app.store.read_log(id)
 }
 
+async fn list_system_packages(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SystemPackagesResponse>, ApiFailure> {
+    authorize(&app, &headers, None)?;
+    let Some(directory) = app.repository.platform.system_packages_directory.clone() else {
+        return Ok(Json(SystemPackagesResponse {
+            packages: Vec::new(),
+        }));
+    };
+    let mut entries = tokio::fs::read_dir(&directory).await.map_err(|error| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "reading system packages directory {}: {}",
+                directory.display(),
+                error
+            ),
+        )
+    })?;
+    let mut packages = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "reading system packages directory {}: {}",
+                directory.display(),
+                error
+            ),
+        )
+    })? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".hpkg") || name.ends_with(".DependencyInfo")) {
+            continue;
+        }
+        let metadata = entry.metadata().await.map_err(|error| {
+            ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "reading system package {}: {}",
+                    entry.path().display(),
+                    error
+                ),
+            )
+        })?;
+        if metadata.is_file() {
+            packages.push(name);
+        }
+    }
+    packages.sort();
+    Ok(Json(SystemPackagesResponse { packages }))
+}
+
 async fn get_package(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, ApiFailure> {
     authorize(&app, &headers, None)?;
-    let path = app.store.artifact_path(&name)?;
+    let artifact = app.store.artifact_path(&name)?;
+    let path = if artifact.is_file() {
+        artifact
+    } else if let Some(directory) = &app.repository.platform.system_packages_directory {
+        let system_path = directory.join(&name);
+        if system_path.is_file() {
+            system_path
+        } else {
+            return Err(ApiFailure::new(
+                StatusCode::NOT_FOUND,
+                format!("package {} not found", name),
+            ));
+        }
+    } else {
+        return Err(ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            format!("package {} not found", name),
+        ));
+    };
     let bytes = tokio::fs::read(&path).await.map_err(|error| {
         ApiFailure::new(
-            StatusCode::NOT_FOUND,
-            format!("package {} not found: {}", name, error),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("reading package {}: {}", name, error),
         )
     })?;
     Ok((

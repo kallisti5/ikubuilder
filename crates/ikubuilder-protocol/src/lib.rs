@@ -93,6 +93,14 @@ pub struct PackageRef {
     pub present: bool,
 }
 
+/// Base system packages exposed by the buildmaster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPackagesResponse {
+    /// Package and dependency-info filenames present in the buildmaster's
+    /// configured system package directory.
+    pub packages: Vec<String>,
+}
+
 /// The build specification sent to a builder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {

@@ -53,7 +53,7 @@ Flags:
 | `--data-dir` | persistent state, packages, logs and repositories |
 | `--bind` | listen address (default `127.0.0.1:8080`) |
 | `--token` | shared secret for builders and mutating API calls |
-| `--system-packages-directory` | package set used for dependency solving |
+| `--system-packages-directory` | base system package set used for dependency solving and synced to builders for build sandboxes |
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
 | `--everything-on-start` | enqueue all active ports immediately |
@@ -105,8 +105,9 @@ The agent:
 3. claims one job at a time (one job per agent process; run more agents for more
    concurrency);
 4. checks out the job's `tree_revision` if the tree is a git checkout;
-5. downloads the dependency `.hpkg` files it needs from
-   `/api/v1/packages/<name>` into its build directory;
+5. synchronizes the buildmaster's base system packages via
+   `/api/v1/system-packages` and downloads any missing dependency `.hpkg` files
+   from `/api/v1/packages/<name>` into its build directory;
 6. builds the port in-process with `ikubuilder-core`;
 7. uploads each resulting `.hpkg`;
 8. reports completion (success/failure) with duration and optional artifact

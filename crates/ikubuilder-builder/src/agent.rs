@@ -17,7 +17,7 @@ use ikubuilder_core::port::PortOptions;
 use ikubuilder_core::repository::Repository;
 use ikubuilder_protocol::{
     ArtifactMeta, BuildJob, BuilderRegistration, ClaimRequest, ClaimResponse, Heartbeat,
-    HeartbeatResponse, JobCompletion, LogChunk,
+    HeartbeatResponse, JobCompletion, LogChunk, SystemPackagesResponse,
 };
 use uuid::Uuid;
 
@@ -301,7 +301,11 @@ fn run_build(
     log: &mut LogForwarder,
 ) -> Result<Vec<PathBuf>> {
     sync_ports_tree(&config.tree_path, job.spec.tree_revision.as_deref(), log)?;
-    download_dependencies(client, job, config, platform, log)?;
+    let mut platform = platform.clone();
+    if let Some(system_directory) = sync_system_packages(client, config, log)? {
+        platform.system_packages_directory = Some(system_directory);
+    }
+    download_dependencies(client, job, config, &platform, log)?;
 
     let repository = Repository::scan(
         config.clone(),
@@ -367,6 +371,70 @@ fn sync_ports_tree(tree: &Path, revision: Option<&str>, log: &mut LogForwarder) 
         }
     }
     Ok(())
+}
+
+fn sync_system_packages(
+    client: &Client,
+    config: &Config,
+    log: &mut LogForwarder,
+) -> Result<Option<PathBuf>> {
+    let response: SystemPackagesResponse = client
+        .get_json("/api/v1/system-packages")
+        .context("listing buildmaster system packages")?;
+    if response.packages.is_empty() {
+        log.push("buildmaster has no base system packages; using local system packages");
+        return Ok(None);
+    }
+
+    let directory = config.output_directory.join("system-packages");
+    fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
+
+    let mut wanted = std::collections::BTreeSet::new();
+    for name in &response.packages {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            bail!("invalid system package name '{}' from buildmaster", name);
+        }
+        wanted.insert(name.clone());
+    }
+    for entry in
+        fs::read_dir(&directory).with_context(|| format!("reading {}", directory.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !wanted.contains(&name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    for name in &response.packages {
+        let target = directory.join(name);
+        if target.is_file() {
+            cached += 1;
+            continue;
+        }
+        log.push(&format!("system package: downloading {}", name));
+        client
+            .download_to(&format!("/api/v1/packages/{}", name), &target)
+            .with_context(|| format!("downloading system package {}", name))?;
+        downloaded += 1;
+    }
+    log.push(&format!(
+        "system packages synchronized ({} total, {} fetched, {} cached)",
+        response.packages.len(),
+        downloaded,
+        cached
+    ));
+    Ok(Some(directory))
 }
 
 fn download_dependencies(

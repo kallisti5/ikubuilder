@@ -62,6 +62,19 @@ impl Client {
         request
     }
 
+    pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .get(path)
+            .call()
+            .with_context(|| format!("GET {}", self.url(path)))?;
+        let text = response
+            .into_body()
+            .read_to_string()
+            .with_context(|| format!("reading GET {}", self.url(path)))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("parsing GET {} response: {}", self.url(path), text))
+    }
+
     pub fn post_json<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
         let response = self
             .post(path)
