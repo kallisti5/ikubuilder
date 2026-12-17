@@ -268,8 +268,8 @@ Builders are clients; the server is the only listener. The protocol is in
 | POST | `/api/v1/jobs/{id}/log` | append a log chunk |
 | PUT | `/api/v1/jobs/{id}/artifacts/{name}` | upload an `.hpkg` |
 | POST | `/api/v1/jobs/{id}/complete` | success/failure and metadata |
-| GET | `/api/v1/system-packages` | list base system packages |
-| GET | `/api/v1/packages/{name}` | download a dependency or system package |
+| GET | `/api/v1/system-packages?architecture=<arch>` | list base system packages for an architecture |
+| GET | `/api/v1/packages/{name}?architecture=<arch>` | download a dependency or system package |
 | POST | `/api/v1/enqueue` | enqueue ports/everything/changed |
 | GET | `/api/v1/status` | dashboard/status snapshot |
 

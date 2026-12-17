@@ -1,5 +1,6 @@
 //! HTTP API for the buildmaster.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -28,6 +29,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub state: Arc<RwLock<ServerState>>,
     pub repository: Arc<Repository>,
+    pub system_packages_root: Option<PathBuf>,
     pub token: Option<String>,
     pub version: String,
     pub max_attempts: u32,
@@ -237,12 +239,51 @@ async fn get_log(State(app): State<AppState>, Path(id): Path<Uuid>) -> String {
     app.store.read_log(id)
 }
 
+#[derive(Debug, Deserialize)]
+struct SystemPackagesQuery {
+    architecture: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackageQuery {
+    architecture: Option<String>,
+}
+
+fn validate_architecture(architecture: &str) -> Result<(), ApiFailure> {
+    if architecture.is_empty()
+        || architecture.contains('/')
+        || architecture.contains('\\')
+        || architecture == "."
+        || architecture == ".."
+    {
+        return Err(ApiFailure::bad_request(format!(
+            "invalid architecture '{}'",
+            architecture
+        )));
+    }
+    Ok(())
+}
+
+fn system_packages_directory(
+    app: &AppState,
+    architecture: Option<&str>,
+) -> Result<Option<PathBuf>, ApiFailure> {
+    let Some(root) = &app.system_packages_root else {
+        return Ok(None);
+    };
+    let architecture =
+        architecture.unwrap_or_else(|| app.repository.platform.target_architecture.as_str());
+    validate_architecture(architecture)?;
+    Ok(Some(root.join(architecture)))
+}
+
 async fn list_system_packages(
     State(app): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<SystemPackagesQuery>,
 ) -> Result<Json<SystemPackagesResponse>, ApiFailure> {
     authorize(&app, &headers, None)?;
-    let Some(directory) = app.repository.platform.system_packages_directory.clone() else {
+    let Some(directory) = system_packages_directory(&app, query.architecture.as_deref())? else {
         return Ok(Json(SystemPackagesResponse {
             packages: Vec::new(),
         }));
@@ -294,12 +335,15 @@ async fn get_package(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(query): Query<PackageQuery>,
 ) -> Result<Response, ApiFailure> {
     authorize(&app, &headers, None)?;
     let artifact = app.store.artifact_path(&name)?;
     let path = if artifact.is_file() {
         artifact
-    } else if let Some(directory) = &app.repository.platform.system_packages_directory {
+    } else if let Some(directory) =
+        system_packages_directory(&app, query.architecture.as_deref())?
+    {
         let system_path = directory.join(&name);
         if system_path.is_file() {
             system_path

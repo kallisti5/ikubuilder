@@ -302,7 +302,9 @@ fn run_build(
 ) -> Result<Vec<PathBuf>> {
     sync_ports_tree(&config.tree_path, job.spec.tree_revision.as_deref(), log)?;
     let mut platform = platform.clone();
-    if let Some(system_directory) = sync_system_packages(client, config, log)? {
+    if let Some(system_directory) =
+        sync_system_packages(client, config, &job.spec.target_architecture, log)?
+    {
         platform.system_packages_directory = Some(system_directory);
     }
     download_dependencies(client, job, config, &platform, log)?;
@@ -376,17 +378,35 @@ fn sync_ports_tree(tree: &Path, revision: Option<&str>, log: &mut LogForwarder) 
 fn sync_system_packages(
     client: &Client,
     config: &Config,
+    architecture: &str,
     log: &mut LogForwarder,
 ) -> Result<Option<PathBuf>> {
+    if architecture.is_empty()
+        || architecture.contains('/')
+        || architecture.contains('\\')
+        || architecture == "."
+        || architecture == ".."
+    {
+        bail!("invalid target architecture '{}'", architecture);
+    }
     let response: SystemPackagesResponse = client
-        .get_json("/api/v1/system-packages")
+        .get_json(&format!(
+            "/api/v1/system-packages?architecture={}",
+            architecture
+        ))
         .context("listing buildmaster system packages")?;
     if response.packages.is_empty() {
-        log.push("buildmaster has no base system packages; using local system packages");
+        log.push(&format!(
+            "buildmaster has no base system packages for {}; using local system packages",
+            architecture
+        ));
         return Ok(None);
     }
 
-    let directory = config.output_directory.join("system-packages");
+    let directory = config
+        .output_directory
+        .join("system-packages")
+        .join(architecture);
     fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
 
     let mut wanted = std::collections::BTreeSet::new();
@@ -424,7 +444,13 @@ fn sync_system_packages(
         }
         log.push(&format!("system package: downloading {}", name));
         client
-            .download_to(&format!("/api/v1/packages/{}", name), &target)
+            .download_to(
+                &format!(
+                    "/api/v1/packages/{}?architecture={}",
+                    name, architecture
+                ),
+                &target,
+            )
             .with_context(|| format!("downloading system package {}", name))?;
         downloaded += 1;
     }
@@ -485,7 +511,10 @@ fn download_dependencies(
         ));
         client
             .download_to(
-                &format!("/api/v1/packages/{}", dependency.hpkg_name),
+                &format!(
+                    "/api/v1/packages/{}?architecture={}",
+                    dependency.hpkg_name, job.spec.target_architecture
+                ),
                 &target,
             )
             .with_context(|| format!("downloading {}", dependency.hpkg_name))?;

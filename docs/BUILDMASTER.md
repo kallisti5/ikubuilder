@@ -40,7 +40,7 @@ The buildmaster needs:
 ikubuilder-buildmaster \
   --config /var/buildmaster/haikuports/haikuports.conf \
   --data-dir /var/buildmaster/state \
-  --system-packages-directory /var/buildmaster/system-packages/master \
+  --system-packages-directory /var/buildmaster/system-packages \
   --bind 0.0.0.0:8080 \
   --token-file /run/secrets/ikubuilder-token
 ```
@@ -53,7 +53,7 @@ Flags:
 | `--data-dir` | persistent state, packages, logs and repositories |
 | `--bind` | listen address (default `127.0.0.1:8080`) |
 | `--token` | shared secret for builders and mutating API calls |
-| `--system-packages-directory` | base system package set used for dependency solving and synced to builders for build sandboxes |
+| `--system-packages-directory` | root of the per-architecture base system package sets (`<root>/<architecture>/...`), used for dependency solving and synced to builders for build sandboxes |
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
 | `--everything-on-start` | enqueue all active ports immediately |
@@ -188,8 +188,8 @@ in `state.db`.
 ## Operations checklist
 
 1. Check out the HaikuPorts tree and configure `haikuports.conf`.
-2. Prepare the system package set under
-   `system-packages/<branch>` (the `generate_system_packages` tool from
+2. Prepare one system package set per architecture under
+   `system-packages/<architecture>/` (the `generate_system_packages` tool from
    HaikuPorter is a good starting point).
 3. Start the buildmaster with a persistent `--data-dir`.
 4. Start one agent per build slot.

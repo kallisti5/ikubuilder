@@ -146,7 +146,7 @@ ikubuilder-buildmaster \
     --data-dir /var/buildmaster/state \
     --bind 0.0.0.0:8080 \
     --token-file /run/secrets/ikubuilder-token \
-    --system-packages-directory /var/buildmaster/system-packages/master
+    --system-packages-directory /var/buildmaster/system-packages
 ```
 
 Open `http://<host>:8080/` for the dashboard. Builders are separate machines or

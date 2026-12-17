@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
 
     let data_dir = std::path::absolute(&args.data_dir)
         .with_context(|| format!("resolving data directory {}", args.data_dir.display()))?;
-    let system_packages_directory = args
+    let system_packages_root = args
         .system_packages_directory
         .as_ref()
         .map(|path| {
@@ -111,8 +111,11 @@ async fn main() -> Result<()> {
     config.packages_path = store.packages_dir.clone();
     config.repository_path = store.repository_dir.clone();
 
-    let platform =
-        Platform::detect(&config, true)?.with_system_packages_directory(system_packages_directory);
+    let platform = Platform::detect(&config, true)?;
+    let system_packages_directory = system_packages_root
+        .as_ref()
+        .map(|root| root.join(platform.target_architecture.as_str()));
+    let platform = platform.with_system_packages_directory(system_packages_directory);
     let repository = std::sync::Arc::new(Repository::scan(
         config,
         platform,
@@ -137,6 +140,7 @@ async fn main() -> Result<()> {
         store: store.clone(),
         state: std::sync::Arc::new(tokio::sync::RwLock::new(state)),
         repository: repository.clone(),
+        system_packages_root,
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_attempts: args.max_attempts,
