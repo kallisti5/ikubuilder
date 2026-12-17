@@ -1,0 +1,75 @@
+#!/bin/bash
+
+if [ $# -ne 3 ]; then	
+	echo "generates an archive of system-packages for ikubuilder buildmaster"
+	echo ""
+	echo "reminder: ensure the *iku distro and buildtools directories are on the branches you want"
+	echo "usage: $0 <iku dir> <buildtools dir> <arch>"
+	exit 1
+fi
+
+IKU_DISTRO=iku
+IKU_SRC=$(realpath $1)
+IKU_BRANCH=$(git -C "${IKU_SRC}" branch --show-current)
+IKU_REV=$(git -C "${IKU_SRC}" describe --dirty --tags --match=hrev* --abbrev=1 | tr '-' '_')
+BUILDTOOLS_SRC=$(realpath $2)
+BUILDTOOLS_BRANCH=$(git -C "${BUILDTOOLS_SRC}" branch --show-current)
+ARCH=$3
+WORK=~/.tmp/generated.$ARCH
+
+rm -rf ${WORK}
+mkdir -p ${WORK}
+
+if [ "${IKU_BRANCH}" == "master" ]; then
+	echo "Warning: 'iku branch is the master/main branch, you likely don't want this!"
+fi
+if [ "${BUILDTOOLS_BRANCH}" == "master" ]; then
+	echo "Warning: buildtools is the master/main branch, you likely don't want this!"
+fi
+
+CPUS=$(nproc)
+if [ $CPUS -gt 8 ]; then
+	# a little cautious for parallel job bugs in our jam
+	CPUS=8
+fi
+
+CONFIGURE="$IKU_SRC/configure -j$CPUS --distro-compatibility official --cross-tools-source $BUILDTOOLS_SRC"
+
+if [ "${ARCH}" == "x86_gcc2h" ]; then
+	CONFIGURE="$CONFIGURE --build-cross-tools x86_gcc2 --build-cross-tools x86"
+else
+	CONFIGURE="$CONFIGURE --build-cross-tools $ARCH"
+fi
+
+## Build jam
+cd "$BUILDTOOLS_SRC"/jam
+make
+cp bin.*/jam $WORK
+
+cd $WORK
+
+# Configure
+$CONFIGURE
+
+# nightly-raw == golidlocks of packages
+./jam -q -j$CPUS @nightly-raw
+
+export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$WORK/objects/linux/lib"
+TOOLS="$WORK/objects/linux/$(uname -m)/release/tools/"
+
+rm -rf ~/.tmp/"${IKU_DISTRO}-${IKU_BRANCH}-$ARCH"
+mkdir -p ~/.tmp/"${IKU_DISTRO}-${IKU_BRANCH}-$ARCH";
+cd ~/.tmp/"${IKU_DISTRO}-${IKU_BRANCH}-$ARCH"
+
+for PACKAGE in "${WORK}"/objects/haiku/*/packaging/packages/*.hpkg
+do
+	cp "$PACKAGE" $("$TOOLS/package/package" info -f "%fileName%" "$PACKAGE")
+done
+cp "$WORK"/download/*.hpkg .
+
+cd ~/.tmp
+rm -f ~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz
+tar cvzf ~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz haiku-${IKU_BRANCH}-$ARCH
+
+echo "~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz is ready for the ikubuilder buildmaster"
+echo "Extract into system-packages-root/$ARCH"
