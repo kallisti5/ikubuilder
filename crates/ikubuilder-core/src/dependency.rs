@@ -1,6 +1,7 @@
 //! Resolvable expressions, provides matching and build planning.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -349,11 +350,11 @@ impl<'a> BuildGraph<'a> {
     pub fn resolve(&self, targets: &[String]) -> Result<Vec<BuildPlanItem>> {
         let mut resolved = Vec::new();
         let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
-        let mut stack: Vec<String> = Vec::new();
+        let mut stack: Vec<VisitFrame> = Vec::new();
 
         for target in targets {
             let port_id = self.resolve_port_id(target)?;
-            self.visit(&port_id, true, &mut state, &mut stack, &mut resolved)?;
+            self.visit(&port_id, true, None, &mut state, &mut stack, &mut resolved)?;
         }
 
         Ok(resolved)
@@ -380,24 +381,24 @@ impl<'a> BuildGraph<'a> {
         &self,
         port_id: &str,
         is_root: bool,
+        via: Option<DependencyEdge>,
         state: &mut BTreeMap<String, VisitState>,
-        stack: &mut Vec<String>,
+        stack: &mut Vec<VisitFrame>,
         resolved: &mut Vec<BuildPlanItem>,
     ) -> Result<()> {
         match state.get(port_id) {
             Some(VisitState::Done) => return Ok(()),
             Some(VisitState::Visiting) => {
-                let mut chain = stack.join(" -> ");
-                if !chain.is_empty() {
-                    chain.push_str(" -> ");
-                }
-                chain.push_str(port_id);
-                return Err(Error::Resolution(format!("circular dependency: {}", chain)));
+                let error = format_cycle(stack, via.as_ref(), port_id);
+                return Err(Error::Resolution(error));
             }
             None => {}
         }
         state.insert(port_id.to_string(), VisitState::Visiting);
-        stack.push(port_id.to_string());
+        stack.push(VisitFrame {
+            port_id: port_id.to_string(),
+            via,
+        });
 
         let position = *self
             .port_by_id
@@ -410,7 +411,7 @@ impl<'a> BuildGraph<'a> {
         let mut dependencies: BTreeMap<String, DependencyArtifact> = BTreeMap::new();
 
         for requirement in requirements_for(port, is_root) {
-            let expression = ResolvableExpression::parse(&requirement, false);
+            let expression = ResolvableExpression::parse(&requirement.value, false);
             if expression.name.is_empty() {
                 continue;
             }
@@ -445,21 +446,38 @@ impl<'a> BuildGraph<'a> {
                     continue;
                 }
                 if let Some(provider_port_id) = &provider.port_id {
-                    self.visit(provider_port_id, false, state, stack, resolved)?;
+                    let edge = DependencyEdge {
+                        from: port_id.to_string(),
+                        to: provider_port_id.clone(),
+                        requirement: requirement.clone(),
+                        provider: provider.revisioned_name(),
+                    };
+                    self.visit(
+                        provider_port_id,
+                        false,
+                        Some(edge),
+                        state,
+                        stack,
+                        resolved,
+                    )?;
                     missing.insert(provider.revisioned_name());
                 } else {
                     // A record without a port cannot be built.
                     return Err(Error::Resolution(format!(
-                        "requirement '{}' of '{}' is not available and cannot be built",
-                        expression, port_id
+                        "requirement '{}' of '{}' ({}) is not available and cannot be built",
+                        expression,
+                        port_id,
+                        requirement.source()
                     )));
                 }
             } else if self.is_available(&expression.name) {
                 present.insert(expression.name.clone());
             } else {
                 return Err(Error::Resolution(format!(
-                    "requirement '{}' of '{}' could not be resolved",
-                    expression, port_id
+                    "requirement '{}' of '{}' ({}) could not be resolved",
+                    expression,
+                    port_id,
+                    requirement.source()
                 )));
             }
         }
@@ -517,7 +535,108 @@ enum VisitState {
     Done,
 }
 
-fn requirements_for(port: &Port, is_root: bool) -> Vec<String> {
+#[derive(Debug, Clone)]
+struct VisitFrame {
+    port_id: String,
+    via: Option<DependencyEdge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RequirementKind {
+    Requires,
+    BuildRequires,
+    BuildPrerequires,
+    ScriptletPrerequisite,
+}
+
+impl fmt::Display for RequirementKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RequirementKind::Requires => "REQUIRES",
+            RequirementKind::BuildRequires => "BUILD_REQUIRES",
+            RequirementKind::BuildPrerequires => "BUILD_PREREQUIRES",
+            RequirementKind::ScriptletPrerequisite => "scriptlet prerequirement",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Requirement {
+    value: String,
+    kind: RequirementKind,
+    package: String,
+}
+
+impl Requirement {
+    fn new(value: &str, kind: RequirementKind, package: &str) -> Self {
+        Requirement {
+            value: value.to_string(),
+            kind,
+            package: package.to_string(),
+        }
+    }
+
+    fn source(&self) -> String {
+        match self.kind {
+            RequirementKind::ScriptletPrerequisite => self.kind.to_string(),
+            _ => format!("{} of package '{}'", self.kind, self.package),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DependencyEdge {
+    from: String,
+    to: String,
+    requirement: Requirement,
+    provider: String,
+}
+
+impl fmt::Display for DependencyEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} requires '{}' ({}) -> {} (matched package '{}')",
+            self.from, self.requirement.value, self.requirement.source(), self.to, self.provider
+        )
+    }
+}
+
+fn format_cycle(stack: &[VisitFrame], via: Option<&DependencyEdge>, port_id: &str) -> String {
+    let cycle_start = stack
+        .iter()
+        .position(|frame| frame.port_id == port_id)
+        .unwrap_or(0);
+    let cycle = &stack[cycle_start..];
+
+    let mut chain = cycle
+        .iter()
+        .map(|frame| frame.port_id.as_str())
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    if !chain.is_empty() {
+        chain.push_str(" -> ");
+    }
+    chain.push_str(port_id);
+
+    let mut message = format!("circular dependency: {}", chain);
+    let mut details = Vec::new();
+    for frame in &cycle[1..] {
+        if let Some(edge) = &frame.via {
+            details.push(format!("  {}", edge));
+        }
+    }
+    if let Some(edge) = via {
+        details.push(format!("  {}", edge));
+    }
+    if !details.is_empty() {
+        message.push('\n');
+        message.push_str(&details.join("\n"));
+    }
+    message
+}
+
+fn requirements_for(port: &Port, is_root: bool) -> Vec<Requirement> {
     let mut requirements = Vec::new();
     let triple_name = if port.config.is_cross_build_repository && !port.name.contains("_cross_") {
         port.effective_target_architecture.triple_as_name()
@@ -528,17 +647,38 @@ fn requirements_for(port: &Port, is_root: bool) -> Vec<String> {
         if package.is_source() {
             continue;
         }
-        requirements.extend(package.keys.build_requires.clone());
-        requirements.extend(package.keys.build_prerequires.clone());
+        requirements.extend(
+            package
+                .keys
+                .build_requires
+                .iter()
+                .map(|value| Requirement::new(value, RequirementKind::BuildRequires, &package.name)),
+        );
+        requirements.extend(package.keys.build_prerequires.iter().map(|value| {
+            Requirement::new(value, RequirementKind::BuildPrerequires, &package.name)
+        }));
         if !is_root {
-            requirements.extend(package.keys.requires.clone());
+            requirements.extend(
+                package
+                    .keys
+                    .requires
+                    .iter()
+                    .map(|value| Requirement::new(value, RequirementKind::Requires, &package.name)),
+            );
         }
     }
     requirements.extend(scriptlets::scriptlet_prerequirements(
         triple_name.as_deref(),
-    ));
-    requirements.sort();
-    requirements.dedup();
+    ).into_iter().map(|value| {
+        Requirement::new(&value, RequirementKind::ScriptletPrerequisite, "")
+    }));
+    requirements.sort_by(|a, b| {
+        a.value
+            .cmp(&b.value)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.package.cmp(&b.package))
+    });
+    requirements.dedup_by(|a, b| a.value == b.value);
     requirements
 }
 
@@ -813,5 +953,47 @@ mod tests {
 
         let found = index.find(&expression("foo >= 1.0")).unwrap();
         assert!(found.present);
+    }
+
+    #[test]
+    fn cycle_details_include_the_requirement_and_provider() {
+        let a_to_b = DependencyEdge {
+            from: "a-1.0".to_string(),
+            to: "b-2.0".to_string(),
+            requirement: Requirement::new("cmd:b", RequirementKind::BuildPrerequires, "a"),
+            provider: "b-2.0-1".to_string(),
+        };
+        let b_to_a = DependencyEdge {
+            from: "b-2.0".to_string(),
+            to: "a-1.0".to_string(),
+            requirement: Requirement::new("lib:liba", RequirementKind::Requires, "b"),
+            provider: "a-1.0-1".to_string(),
+        };
+        let stack = vec![
+            VisitFrame {
+                port_id: "root-1.0".to_string(),
+                via: None,
+            },
+            VisitFrame {
+                port_id: "a-1.0".to_string(),
+                via: Some(DependencyEdge {
+                    from: "root-1.0".to_string(),
+                    to: "a-1.0".to_string(),
+                    requirement: Requirement::new("lib:liba", RequirementKind::Requires, "root"),
+                    provider: "a-1.0-1".to_string(),
+                }),
+            },
+            VisitFrame {
+                port_id: "b-2.0".to_string(),
+                via: Some(a_to_b),
+            },
+        ];
+        let message = format_cycle(&stack, Some(&b_to_a), "a-1.0");
+        assert_eq!(
+            message,
+            "circular dependency: a-1.0 -> b-2.0 -> a-1.0\n  \
+             a-1.0 requires 'cmd:b' (BUILD_PREREQUIRES of package 'a') -> b-2.0 (matched package 'b-2.0-1')\n  \
+             b-2.0 requires 'lib:liba' (REQUIRES of package 'b') -> a-1.0 (matched package 'a-1.0-1')"
+        );
     }
 }

@@ -219,7 +219,7 @@ fn split_list(value: &str) -> Vec<String> {
     value
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(ToString::to_string)
         .collect()
 }
@@ -583,5 +583,11 @@ mod tests {
             archs.get("x86_64"),
             Some(crate::architecture::Status::Stable)
         );
+    }
+
+    #[test]
+    fn lists_skip_comment_lines() {
+        let values = split_list("\n\tfoo = 1.0\n\t# comment\n\tbar = 2.0\n\t#\n");
+        assert_eq!(values, vec!["foo = 1.0", "bar = 2.0"]);
     }
 }

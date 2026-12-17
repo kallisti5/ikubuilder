@@ -22,9 +22,15 @@ use crate::scriptlets;
 use crate::util;
 use crate::version::version_cmp;
 
+/// Bump when recipe parsing semantics change so old cached recipes are
+/// re-evaluated.
+const RECIPE_CACHE_VERSION: u32 = 1;
+
 /// On-disk recipe cache entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedRecipe {
+    #[serde(default)]
+    cache_version: u32,
     modified_nanos: u128,
     recipe: Recipe,
 }
@@ -240,6 +246,9 @@ impl Repository {
         let path = self.recipe_cache_path(entry, secondary);
         let contents = std::fs::read_to_string(&path).ok()?;
         let cached: CachedRecipe = serde_json::from_str(&contents).ok()?;
+        if cached.cache_version != RECIPE_CACHE_VERSION {
+            return None;
+        }
         if cached.modified_nanos != modified_nanos(&entry.recipe_path) {
             return None;
         }
@@ -257,6 +266,7 @@ impl Repository {
     ) {
         let path = self.recipe_cache_path(entry, secondary);
         let cached = CachedRecipe {
+            cache_version: RECIPE_CACHE_VERSION,
             modified_nanos: modified_nanos(&entry.recipe_path),
             recipe: recipe.as_ref().clone(),
         };
