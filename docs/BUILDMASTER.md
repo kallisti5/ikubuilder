@@ -143,8 +143,10 @@ curl -s -X POST https://build.example.com/api/v1/enqueue \
 `mode: "changed"` runs `git diff-tree` in the ports tree and maps changed files
 to ports (recipes, patches, additional files). The baseline is either the
 `revision` field in the request or the server's `processed_revision`, which is
-updated when a changed run is enqueued. With no baseline it behaves like
-`everything`.
+updated when a changed run completes successfully. If a changed target is
+skipped because that port already has a queued or building job, the baseline is
+left unchanged so the next changed enqueue replans the target. With no
+baseline it behaves like `everything`.
 
 `mode: "repository"` currently records a repository-update request in the status
 but does not rebuild the published repository yet.

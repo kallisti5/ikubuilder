@@ -111,6 +111,7 @@ pub fn apply_plan(
     let run_id = Uuid::new_v4();
     let mut skipped = Vec::new();
     let mut job_ids = Vec::new();
+    let mut deferred_changed_revision = false;
     let tree = &repository.config.tree_path;
 
     for item in plan {
@@ -119,6 +120,12 @@ pub fn apply_plan(
             .values()
             .any(|job| job.spec.port_id == item.port_id && !job.state.is_terminal())
         {
+            if request.mode == EnqueueMode::Changed {
+                // The active job was planned against an earlier source or
+                // recipe revision. This changed run cannot claim the new
+                // revision was processed until the port can be planned again.
+                deferred_changed_revision = true;
+            }
             skipped.push(SkippedPort {
                 port: item.port_id.clone(),
                 reason: "already queued or building".to_string(),
@@ -231,20 +238,29 @@ pub fn apply_plan(
         .unwrap_or(0)
         + 1;
 
+    // A changed run that skipped an actively building port must not advance
+    // the baseline: doing so would permanently hide that port's newer source
+    // or recipe revision. Leaving the run revision unset makes finish_runs
+    // ignore it, so the next changed enqueue replans from the old baseline.
+    let run_revision = if request.mode == EnqueueMode::Changed && deferred_changed_revision {
+        None
+    } else {
+        effective_revision.clone()
+    };
     let mut run = BuildRun {
         id: run_id,
         mode: request.mode,
         created_at: now,
         sequence,
         finished_at: None,
-        revision: effective_revision.clone(),
+        revision: run_revision.clone(),
         job_ids: job_ids.clone(),
     };
     // A changed run with no jobs has nothing to wait for; its revision can be
-    // recorded immediately.
+    // recorded immediately unless it deferred an actively building port.
     if request.mode == EnqueueMode::Changed && job_ids.is_empty() {
         run.finished_at = Some(now);
-        if let Some(revision) = effective_revision {
+        if let Some(revision) = run_revision {
             state.processed_revision = Some(revision);
         }
     }
@@ -927,6 +943,13 @@ pub fn expire_leases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ikubuilder_core::architecture::Arch;
+    use ikubuilder_core::config::Config;
+    use ikubuilder_core::package::PackageArtifact;
+    use ikubuilder_core::platform::{Platform, PlatformKind};
+    use ikubuilder_core::port::PortOptions;
+    use std::fs;
+    use std::path::PathBuf;
 
     fn make_job(port: &str, state: JobState, missing: &[&str], produces: &[&str]) -> BuildJob {
         let spec = JobSpec {
@@ -946,6 +969,142 @@ mod tests {
             present: Vec::new(),
         };
         BuildJob::new(spec, state, 0)
+    }
+
+    fn test_repository(dir: &std::path::Path) -> Repository {
+        let tree = dir.join("tree");
+        fs::create_dir_all(&tree).expect("create tree");
+        let config = Config::for_builder(
+            tree,
+            dir.join("work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        Repository::scan(config, platform, PortOptions::default()).expect("scan repository")
+    }
+
+    fn plan_item(port: &str, version: &str, revision: u32, revisioned: &str) -> BuildPlanItem {
+        BuildPlanItem {
+            port_id: format!("{}-{}", port, version),
+            port_name: port.to_string(),
+            version: version.to_string(),
+            revision,
+            category: "test".to_string(),
+            recipe_path: PathBuf::from(format!("test/{}/{}-{}.recipe", port, port, version)),
+            produces: vec![PackageArtifact {
+                name: port.to_string(),
+                version: version.to_string(),
+                versioned_name: revisioned.to_string(),
+                hpkg_name: format!("{}-x86_64.hpkg", revisioned),
+                architecture: "x86_64".to_string(),
+                extension: String::new(),
+            }],
+            dependencies: Vec::new(),
+            missing: Vec::new(),
+            present: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn changed_revision_is_deferred_while_target_port_is_building() {
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-deferred-revision-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let store = Store::open(dir.join("data")).expect("open store");
+        let repository = test_repository(&dir);
+        let mut state = State {
+            ports_tree_head: "new-rev".to_string(),
+            ..State::default()
+        };
+
+        let active = make_job("foo", JobState::Running, &[], &["foo-1.0-1"]);
+        let active_id = active.id;
+        state.jobs.insert(active_id, active);
+
+        let request = EnqueueRequest {
+            mode: EnqueueMode::Changed,
+            ports: Vec::new(),
+            revision: None,
+            force: false,
+        };
+
+        // A changed run containing only the actively building port must not
+        // finish with the new revision marked as processed.
+        let response = apply_plan(
+            &mut state,
+            &store,
+            vec![plan_item("foo", "1.0", 2, "foo-1.0-2")],
+            &request,
+            &repository,
+            10,
+        )
+        .expect("apply deferred changed plan");
+        assert_eq!(response.jobs, 0);
+        let run = &state.runs[&response.run_id];
+        assert_eq!(run.revision, None);
+        assert_eq!(run.finished_at, Some(10));
+        assert_eq!(state.processed_revision, None);
+
+        // Other jobs from the same changed run may finish, but the deferred
+        // run still must not advance the baseline.
+        let response = apply_plan(
+            &mut state,
+            &store,
+            vec![
+                plan_item("foo", "1.0", 2, "foo-1.0-2"),
+                plan_item("bar", "1.0", 1, "bar-1.0-1"),
+            ],
+            &request,
+            &repository,
+            11,
+        )
+        .expect("apply partial changed plan");
+        assert_eq!(response.jobs, 1);
+        let run_id = response.run_id;
+        assert_eq!(state.runs[&run_id].revision, None);
+        let bar_job_id = state.runs[&run_id].job_ids[0];
+        state.jobs.get_mut(&bar_job_id).unwrap().state = JobState::Succeeded;
+        finish_runs(&mut state, 12);
+        assert!(state.runs[&run_id].finished_at.is_some());
+        assert_eq!(state.processed_revision, None);
+
+        // Once the old job is terminal, a retry can plan the new revision and
+        // advance the baseline after success.
+        state.jobs.get_mut(&active_id).unwrap().state = JobState::Succeeded;
+        let response = apply_plan(
+            &mut state,
+            &store,
+            vec![plan_item("foo", "1.0", 2, "foo-1.0-2")],
+            &request,
+            &repository,
+            13,
+        )
+        .expect("apply retried changed plan");
+        assert_eq!(response.jobs, 1);
+        let retry_run_id = response.run_id;
+        assert_eq!(
+            state.runs[&retry_run_id].revision.as_deref(),
+            Some("new-rev")
+        );
+        let foo_job_id = state.runs[&retry_run_id].job_ids[0];
+        state.jobs.get_mut(&foo_job_id).unwrap().state = JobState::Succeeded;
+        finish_runs(&mut state, 14);
+        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
