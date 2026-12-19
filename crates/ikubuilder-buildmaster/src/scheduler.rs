@@ -39,6 +39,23 @@ pub fn git_tree_info(tree: &Path) -> (String, String) {
     (origin, head)
 }
 
+/// Pull the ports tree from its upstream using a fast-forward-only update.
+pub fn pull_tree(tree: &Path) -> ikubuilder_core::Result<()> {
+    let output = Command::new("git")
+        .arg("pull")
+        .arg("--ff-only")
+        .current_dir(tree)
+        .output()
+        .map_err(ikubuilder_core::Error::Io)?;
+    if !output.status.success() {
+        return Err(ikubuilder_core::Error::msg(format!(
+            "git pull --ff-only failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Files changed since `from` according to git.
 pub fn changed_files(tree: &Path, from: &str) -> ikubuilder_core::Result<Vec<String>> {
     let output = Command::new("git")

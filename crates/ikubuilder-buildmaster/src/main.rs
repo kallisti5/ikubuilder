@@ -59,6 +59,10 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     max_attempts: u32,
 
+    /// Seconds between automatic git pulls and changed-port builds (0 disables).
+    #[arg(long, default_value_t = 900)]
+    sync_interval: u64,
+
     /// Enqueue every active port immediately after startup.
     #[arg(long)]
     everything_on_start: bool,
@@ -139,7 +143,7 @@ async fn main() -> Result<()> {
     let app_state = AppState {
         store: store.clone(),
         state: std::sync::Arc::new(tokio::sync::RwLock::new(state)),
-        repository: repository.clone(),
+        repository: std::sync::Arc::new(tokio::sync::RwLock::new(repository.clone())),
         system_packages_root,
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -147,15 +151,17 @@ async fn main() -> Result<()> {
     };
     let _ticker =
         api::spawn_lease_ticker(app_state.clone(), args.heartbeat_timeout, args.max_attempts);
+    let _tree_ticker = api::spawn_tree_sync_ticker(app_state.clone(), args.sync_interval);
 
     let app = api::router(app_state.clone());
     let listener = TcpListener::bind(&args.bind)
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     tracing::info!(
-        "buildmaster listening on http://{} (tree {})",
+        "buildmaster listening on http://{} (tree {}, sync every {}s)",
         args.bind,
-        repository.config.tree_path.display()
+        repository.config.tree_path.display(),
+        args.sync_interval
     );
 
     axum::serve(listener, app)

@@ -166,6 +166,10 @@ revision the job was planned against, downloads dependencies, builds, uploads
 the resulting `.hpkg` files and reports completion. It sends heartbeats while a
 build is in progress; jobs from lost builders are requeued automatically.
 
+The buildmaster checks its ports-tree git checkout every 15 minutes by default
+(`--sync-interval 900`): it fast-forwards the tree, refreshes its recipe and
+version indexes, and enqueues ports changed since the last processed revision.
+
 Enqueue work from the dashboard or the API:
 
 ```sh

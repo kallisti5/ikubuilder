@@ -56,6 +56,7 @@ Flags:
 | `--system-packages-directory` | root of the per-architecture base system package sets (`<root>/<architecture>/...`), used for dependency solving and synced to builders for build sandboxes |
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
+| `--sync-interval` | seconds between automatic git pulls and changed-port builds (default 900; 0 disables) |
 | `--everything-on-start` | enqueue all active ports immediately |
 
 The server overrides `PACKAGES_PATH` and `REPOSITORY_PATH` from the
@@ -147,6 +148,13 @@ updated when a changed run completes successfully. If a changed target is
 skipped because that port already has a queued or building job, the baseline is
 left unchanged so the next changed enqueue replans the target. With no
 baseline it behaves like `everything`.
+
+The server also runs this automatically every `--sync-interval` seconds
+(default 900): it performs `git pull --ff-only`, rescans the ports tree and
+recipe/version caches, records the new HEAD, and enqueues changed ports. On a
+fresh state database the first sync records the current HEAD as the baseline
+without enqueueing every port; use `--everything-on-start` for an initial full
+build.
 
 `mode: "repository"` currently records a repository-update request in the status
 but does not rebuild the published repository yet.

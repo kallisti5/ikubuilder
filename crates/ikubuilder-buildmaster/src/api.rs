@@ -28,7 +28,7 @@ use crate::state::{State as ServerState, Store};
 pub struct AppState {
     pub store: Arc<Store>,
     pub state: Arc<RwLock<ServerState>>,
-    pub repository: Arc<Repository>,
+    pub repository: Arc<RwLock<Arc<Repository>>>,
     pub system_packages_root: Option<PathBuf>,
     pub token: Option<String>,
     pub version: String,
@@ -57,6 +57,7 @@ pub fn router(app: AppState) -> Router {
 }
 
 /// A handler error.
+#[derive(Debug)]
 struct ApiFailure {
     status: StatusCode,
     message: String,
@@ -146,11 +147,12 @@ async fn healthz() -> &'static str {
 }
 
 async fn status(State(app): State<AppState>) -> Json<ServerStatus> {
+    let repository = app.repository.read().await.clone();
     let state = app.state.read().await;
     Json(state.status(
         &app.version,
-        app.repository.platform.architecture.as_str(),
-        app.repository.platform.target_architecture.as_str(),
+        repository.platform.architecture.as_str(),
+        repository.platform.target_architecture.as_str(),
         util::now_secs(),
     ))
 }
@@ -264,15 +266,21 @@ fn validate_architecture(architecture: &str) -> Result<(), ApiFailure> {
     Ok(())
 }
 
-fn system_packages_directory(
+async fn system_packages_directory(
     app: &AppState,
     architecture: Option<&str>,
 ) -> Result<Option<PathBuf>, ApiFailure> {
     let Some(root) = &app.system_packages_root else {
         return Ok(None);
     };
-    let architecture =
-        architecture.unwrap_or_else(|| app.repository.platform.target_architecture.as_str());
+    let default_architecture = app
+        .repository
+        .read()
+        .await
+        .platform
+        .target_architecture
+        .to_string();
+    let architecture = architecture.unwrap_or(&default_architecture);
     validate_architecture(architecture)?;
     Ok(Some(root.join(architecture)))
 }
@@ -283,7 +291,8 @@ async fn list_system_packages(
     Query(query): Query<SystemPackagesQuery>,
 ) -> Result<Json<SystemPackagesResponse>, ApiFailure> {
     authorize(&app, &headers, None)?;
-    let Some(directory) = system_packages_directory(&app, query.architecture.as_deref())? else {
+    let Some(directory) = system_packages_directory(&app, query.architecture.as_deref()).await?
+    else {
         return Ok(Json(SystemPackagesResponse {
             packages: Vec::new(),
         }));
@@ -342,7 +351,7 @@ async fn get_package(
     let path = if artifact.is_file() {
         artifact
     } else if let Some(directory) =
-        system_packages_directory(&app, query.architecture.as_deref())?
+        system_packages_directory(&app, query.architecture.as_deref()).await?
     {
         let system_path = directory.join(&name);
         if system_path.is_file() {
@@ -491,23 +500,34 @@ async fn enqueue(
     Json(request): Json<EnqueueRequest>,
 ) -> Result<Json<EnqueueResponse>, ApiFailure> {
     authorize(&app, &headers, None)?;
+    Ok(Json(enqueue_request(&app, request).await?))
+}
 
+async fn enqueue_request(
+    app: &AppState,
+    request: EnqueueRequest,
+) -> Result<EnqueueResponse, ApiFailure> {
     if request.mode == ikubuilder_protocol::EnqueueMode::Repository {
         let mut state = app.state.write().await;
         state.build_status = "repository update requested".to_string();
         app.store.save(&state)?;
-        return Ok(Json(EnqueueResponse {
+        return Ok(EnqueueResponse {
             run_id: Uuid::new_v4(),
             jobs: 0,
             skipped: Vec::new(),
-        }));
+        });
     }
 
     let processed = app.state.read().await.processed_revision.clone();
-    let repository = app.repository.clone();
+    let repository = app.repository.read().await.clone();
+    let targets_repository = repository.clone();
     let request_for_targets = request.clone();
     let targets = tokio::task::spawn_blocking(move || {
-        scheduler::compute_targets(&repository, &request_for_targets, processed.as_deref())
+        scheduler::compute_targets(
+            &targets_repository,
+            &request_for_targets,
+            processed.as_deref(),
+        )
     })
     .await??;
 
@@ -522,28 +542,29 @@ async fn enqueue(
                 &app.store,
                 Vec::new(),
                 &request,
-                &app.repository,
+                &repository,
                 util::now_secs(),
             )?;
             response.skipped.push(ikubuilder_protocol::SkippedPort {
                 port: "<none>".to_string(),
                 reason: "no matching ports to build".to_string(),
             });
-            return Ok(Json(response));
+            return Ok(response);
         }
-        return Ok(Json(EnqueueResponse {
+        return Ok(EnqueueResponse {
             run_id: Uuid::new_v4(),
             jobs: 0,
             skipped: vec![ikubuilder_protocol::SkippedPort {
                 port: "<none>".to_string(),
                 reason: "no matching ports to build".to_string(),
             }],
-        }));
+        });
     }
 
-    let repository = app.repository.clone();
+    let plan_repository = repository.clone();
     let plan = tokio::task::spawn_blocking(move || {
-        repository.build_plan_with_progress(&targets, |message| tracing::info!("{}", message))
+        plan_repository
+            .build_plan_with_progress(&targets, |message| tracing::info!("{}", message))
     })
     .await??;
 
@@ -553,10 +574,10 @@ async fn enqueue(
         &app.store,
         plan,
         &request,
-        &app.repository,
+        &repository,
         util::now_secs(),
     )?;
-    Ok(Json(response))
+    Ok(response)
 }
 
 /// Spawn the lease-expiry background task.
@@ -585,4 +606,277 @@ pub fn spawn_lease_ticker(
             }
         }
     })
+}
+
+/// Spawn the periodic ports-tree sync task: pull the configured git
+/// checkout, rescan the repository, then enqueue changed ports.
+pub fn spawn_tree_sync_ticker(
+    app: AppState,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if interval_secs == 0 {
+            tracing::info!("automatic ports-tree sync disabled");
+            return;
+        }
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match sync_ports_tree(&app).await {
+                Ok(Some(response)) => tracing::info!(
+                    "automatic changed build enqueued {} job(s), skipped {} port(s)",
+                    response.jobs,
+                    response.skipped.len()
+                ),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!("automatic ports-tree sync failed: {}", error.message)
+                }
+            }
+        }
+    })
+}
+
+async fn sync_ports_tree(app: &AppState) -> Result<Option<EnqueueResponse>, ApiFailure> {
+    let repository = app.repository.read().await.clone();
+    let tree = repository.config.tree_path.clone();
+    if !tree.join(".git").exists() {
+        tracing::debug!(
+            "ports tree {} is not a git checkout; skipping automatic sync",
+            tree.display()
+        );
+        return Ok(None);
+    }
+
+    let pull_tree = tree.clone();
+    match tokio::task::spawn_blocking(move || scheduler::pull_tree(&pull_tree)).await? {
+        Ok(()) => tracing::debug!("ports tree {} pulled", tree.display()),
+        Err(error) => tracing::warn!(
+            "automatic ports-tree pull failed for {}: {}",
+            tree.display(),
+            error
+        ),
+    }
+
+    // Rescan even if the pull failed: this refreshes recipe/version caches
+    // from the working tree and also retries previously deferred changes.
+    let config = repository.config.clone();
+    let platform = repository.platform.clone();
+    let options = repository.options.clone();
+    let refreshed = tokio::task::spawn_blocking(move || {
+        Repository::scan(config, platform, options)
+    })
+    .await??;
+
+    let info_tree = tree.clone();
+    let (origin, head) =
+        tokio::task::spawn_blocking(move || scheduler::git_tree_info(&info_tree)).await?;
+    {
+        let mut state = app.state.write().await;
+        state.ports_tree_origin = origin;
+        state.ports_tree_head = head.clone();
+        app.store.save(&state)?;
+    }
+    *app.repository.write().await = Arc::new(refreshed);
+
+    if head.is_empty() || head.starts_with('<') {
+        tracing::warn!(
+            "ports tree {} has no usable git HEAD; skipping changed build",
+            tree.display()
+        );
+        return Ok(None);
+    }
+
+    let processed = app.state.read().await.processed_revision.clone();
+    let Some(processed) = processed else {
+        // On a fresh state database, establish the baseline at the current
+        // HEAD instead of treating every port as changed. Use
+        // --everything-on-start when a full initial build is desired.
+        let mut state = app.state.write().await;
+        if state.processed_revision.is_none() {
+            state.processed_revision = Some(head.clone());
+            app.store.save(&state)?;
+            tracing::info!("initialized changed-build baseline at {}", head);
+        }
+        return Ok(None);
+    };
+
+    if processed == head {
+        return Ok(None);
+    }
+
+    let response = enqueue_request(
+        app,
+        EnqueueRequest {
+            mode: ikubuilder_protocol::EnqueueMode::Changed,
+            ports: Vec::new(),
+            revision: None,
+            force: false,
+        },
+    )
+    .await?;
+    Ok(Some(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ikubuilder_core::architecture::Arch;
+    use ikubuilder_core::config::Config;
+    use ikubuilder_core::platform::{Platform, PlatformKind};
+    use ikubuilder_core::port::PortOptions;
+    use std::fs;
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn write_recipe(port_dir: &std::path::Path, revision: u32) {
+        fs::create_dir_all(port_dir).expect("create port dir");
+        fs::write(
+            port_dir.join("foo-1.0.recipe"),
+            format!(
+                r#"
+SUMMARY="Small example library package"
+DESCRIPTION="Small example library package description"
+HOMEPAGE="https://example.com/foo"
+COPYRIGHT="2026 Test"
+LICENSE="MIT"
+REVISION="{revision}"
+ARCHITECTURES="x86_64"
+PROVIDES="foo = 1.0"
+SOURCE_URI="https://example.com/foo-1.0.tar.gz"
+CHECKSUM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+"#
+            ),
+        )
+        .expect("write recipe");
+    }
+
+    #[tokio::test]
+    async fn automatic_sync_refreshes_repository_and_enqueues_changed_revision() {
+        if !util::command_available("git") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-auto-sync-{}",
+            Uuid::new_v4()
+        ));
+        let data_dir = dir.join("data");
+        let tree = dir.join("tree");
+        let port_dir = tree.join("dev-libs/foo");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::create_dir_all(&tree).expect("create tree dir");
+        write_recipe(&port_dir, 1);
+        git(&tree, &["init"]);
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", "initial port"]);
+
+        let store = Arc::new(Store::open(&data_dir).expect("open store"));
+        let mut config = Config::for_builder(
+            tree.clone(),
+            dir.join("work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        config.output_directory = data_dir.clone();
+        config.packages_path = store.packages_dir.clone();
+        config.repository_path = store.repository_dir.clone();
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        let repository = Repository::scan(
+            config.clone(),
+            platform.clone(),
+            PortOptions {
+                jobs: 1,
+                quiet: true,
+            },
+        )
+        .expect("scan repository");
+        let (origin, head) = scheduler::git_tree_info(&tree);
+        let state = ServerState {
+            ports_tree_origin: origin,
+            ports_tree_head: head.clone(),
+            ..ServerState::default()
+        };
+        store.save(&state).expect("save initial state");
+        let app = AppState {
+            store: store.clone(),
+            state: Arc::new(RwLock::new(state)),
+            repository: Arc::new(RwLock::new(Arc::new(repository))),
+            system_packages_root: None,
+            token: None,
+            version: "test".to_string(),
+            max_attempts: 3,
+        };
+
+        // First sync initializes the baseline without enqueueing everything.
+        assert!(sync_ports_tree(&app).await.expect("initial sync").is_none());
+        assert_eq!(
+            app.state.read().await.processed_revision.as_deref(),
+            Some(head.as_str())
+        );
+
+        // Populate the old repository's in-memory recipe cache with revision 1.
+        {
+            let old_repository = app.repository.read().await.clone();
+            let mut port = old_repository
+                .load_port("foo", "1.0", None)
+                .expect("load current port");
+            port.parse().expect("parse current recipe");
+            assert_eq!(port.recipe().expect("recipe").revision, 1);
+        }
+
+        write_recipe(&port_dir, 2);
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", "bump revision"]);
+        let new_head = git(&tree, &["rev-parse", "HEAD"]);
+
+        let response = sync_ports_tree(&app)
+            .await
+            .expect("changed sync")
+            .expect("changed run");
+        assert_eq!(response.jobs, 1);
+        {
+            let state = app.state.read().await;
+            assert_eq!(state.ports_tree_head, new_head);
+            assert_eq!(state.processed_revision.as_deref(), Some(head.as_str()));
+            let job = state
+                .jobs
+                .values()
+                .find(|job| job.spec.port_id == "foo-1.0")
+                .expect("queued foo job");
+            assert_eq!(job.spec.revision, 2);
+            assert_eq!(job.spec.tree_revision.as_deref(), Some(new_head.as_str()));
+        }
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
