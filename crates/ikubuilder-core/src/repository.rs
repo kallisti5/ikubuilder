@@ -456,13 +456,22 @@ impl Repository {
     pub fn ports_for_files(&self, files: &[PathBuf]) -> Result<Vec<String>> {
         let files: BTreeSet<PathBuf> = files.iter().cloned().collect();
         let mut result = BTreeSet::new();
-        for entry in self.entries.values() {
-            if files.contains(&entry.recipe_path) {
-                result.insert(entry.id.clone());
+        // Only map changed files to ports that are active and buildable on the
+        // target architecture. A port directory can contain several recipe
+        // versions, and an inactive version must not make the whole changed
+        // plan fail to resolve.
+        for name in self.versions.keys() {
+            let Some(version) = self.active_version(name) else {
                 continue;
-            }
-            if files.iter().any(|file| file.starts_with(&entry.base_dir)) {
-                result.insert(entry.id.clone());
+            };
+            let id = format!("{}-{}", name, version);
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if files.contains(&entry.recipe_path)
+                || files.iter().any(|file| file.starts_with(&entry.base_dir))
+            {
+                result.insert(id);
             }
         }
         Ok(result.into_iter().collect())
@@ -965,4 +974,115 @@ fn check_format_version(tree_path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::architecture::Arch;
+    use crate::platform::PlatformKind;
+
+    fn test_repository(
+        entries: Vec<PortEntry>,
+        versions: BTreeMap<String, Vec<String>>,
+        active: BTreeMap<String, Option<String>>,
+    ) -> Repository {
+        let tree = PathBuf::from("/tmp/ikubuilder-repository-test-tree");
+        let config = Config::for_builder(
+            tree,
+            PathBuf::from("/tmp/ikubuilder-repository-test-work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        let entries = entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
+        let versions = versions
+            .into_iter()
+            .map(|(name, mut list)| {
+                list.sort_by(|a, b| version_cmp(a, b));
+                (name, list)
+            })
+            .collect();
+        Repository {
+            config,
+            platform,
+            options: PortOptions::default(),
+            entries,
+            versions,
+            recipe_cache: Mutex::new(BTreeMap::new()),
+            active_cache: Mutex::new(active),
+            package_index: Mutex::new(None),
+            present_cache: Mutex::new(None),
+        }
+    }
+
+    fn entry(tree: &Path, category: &str, name: &str, version: &str) -> PortEntry {
+        let base_dir = tree.join(category).join(name);
+        PortEntry {
+            id: format!("{}-{}", name, version),
+            name: name.to_string(),
+            version: version.to_string(),
+            category: category.to_string(),
+            recipe_path: base_dir.join(format!("{}-{}.recipe", name, version)),
+            base_dir,
+        }
+    }
+
+    #[test]
+    fn ports_for_files_returns_only_the_active_version() {
+        let tree = PathBuf::from("/tmp/ikubuilder-repository-test-tree");
+        let repository = test_repository(
+            vec![
+                entry(&tree, "dev-libs", "foo", "1.0"),
+                entry(&tree, "dev-libs", "foo", "2.0"),
+                entry(&tree, "games", "dead", "1.0"),
+            ],
+            BTreeMap::from([
+                (
+                    "foo".to_string(),
+                    vec!["1.0".to_string(), "2.0".to_string()],
+                ),
+                ("dead".to_string(), vec!["1.0".to_string()]),
+            ]),
+            BTreeMap::from([
+                ("foo".to_string(), Some("2.0".to_string())),
+                ("dead".to_string(), None),
+            ]),
+        );
+
+        let foo_dir = tree.join("dev-libs/foo");
+        assert_eq!(
+            repository
+                .ports_for_files(&[foo_dir.join("patches/fix.patch")])
+                .unwrap(),
+            vec!["foo-2.0".to_string()]
+        );
+        assert_eq!(
+            repository
+                .ports_for_files(&[foo_dir.join("foo-1.0.recipe")])
+                .unwrap(),
+            vec!["foo-2.0".to_string()]
+        );
+        assert!(repository
+            .ports_for_files(&[tree.join("games/dead/dead-1.0.recipe")])
+            .unwrap()
+            .is_empty());
+        assert!(repository
+            .ports_for_files(&[tree.join("README.md")])
+            .unwrap()
+            .is_empty());
+    }
 }
