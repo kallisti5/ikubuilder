@@ -561,31 +561,28 @@ impl Repository {
         }
 
         // Existing packages may not have a `.DependencyInfo` sidecar (for
-        // example system packages). Ask the package tool for their metadata.
-        if let Some(package_command) = self.config.package_command() {
-            let mut inspected = 0usize;
-            for directory in &directories {
-                let Ok(entries) = std::fs::read_dir(directory) else {
+        // example system packages). Read their embedded `.PackageInfo`
+        // metadata directly with hpkg-rs.
+        let mut inspected = 0usize;
+        for directory in &directories {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("hpkg") {
                     continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("hpkg") {
-                        continue;
-                    }
-                    inspected += 1;
-                    if inspected % 100 == 0 {
-                        progress(&format!("  inspected {} installed package(s)", inspected));
-                    }
-                    if let Some(record) = read_hpkg_record(&path, &package_command) {
-                        by_name.entry(record.revisioned_name()).or_insert(record);
-                    }
+                }
+                inspected += 1;
+                if inspected % 100 == 0 {
+                    progress(&format!("  inspected {} installed package(s)", inspected));
+                }
+                if let Some(record) = read_hpkg_record(&path) {
+                    by_name.entry(record.revisioned_name()).or_insert(record);
                 }
             }
-            progress(&format!("inspected {} installed package(s)", inspected));
-        } else {
-            progress("package tool not found; using .DependencyInfo files only");
         }
+        progress(&format!("inspected {} installed package(s)", inspected));
 
         let records: Vec<PackageRecord> = by_name.into_values().collect();
         progress(&format!(

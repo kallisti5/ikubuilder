@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -726,42 +725,80 @@ pub fn present_records(packages_dir: &std::path::Path) -> Vec<PackageRecord> {
     records
 }
 
-/// Parse an `.hpkg` by asking the `package` tool for its metadata.
+/// Parse an `.hpkg` natively using hpkg-rs.
 ///
 /// This is used for system packages and for packages that were uploaded to the
-/// buildmaster without a `.DependencyInfo` sidecar.
-pub fn read_hpkg_record(path: &Path, package_command: &Path) -> Option<PackageRecord> {
-    let output = package_tool_command(package_command, path).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+/// buildmaster without a `.DependencyInfo` sidecar. The dependency metadata
+/// lives in the package's `.PackageInfo` file, which is read directly without
+/// spawning the Haiku `package` tool.
+pub fn read_hpkg_record(path: &Path) -> Option<PackageRecord> {
+    let package = hpkg::package::Package::load(path).ok()?;
+    let package_info = package.read_file(".PackageInfo").ok()?;
+    let text = std::str::from_utf8(package_info).ok()?;
+
     let mut name = None;
     let mut version = None;
     let mut architecture = None;
     let mut provides = Vec::new();
     let mut requires = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("name:") {
-            name = Some(value.trim().to_string());
-        } else if let Some(value) = line.strip_prefix("version:") {
-            version = Some(value.trim().to_string());
-        } else if let Some(value) = line.strip_prefix("architecture:") {
-            architecture = Some(value.trim().to_string());
-        } else if let Some(value) = line.strip_prefix("provides:") {
-            provides.push(Resolvable::parse(value.trim()));
-        } else if let Some(value) = line.strip_prefix("requires:") {
-            requires.push(value.trim().to_string());
+    let mut section: Option<&str> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(open) = line.strip_suffix('{') {
+            section = Some(match open.trim() {
+                "provides" => "provides",
+                "requires" => "requires",
+                _ => "other",
+            });
+            continue;
+        }
+        if line == "}" {
+            section = None;
+            continue;
+        }
+        match section {
+            Some("provides") => provides.push(Resolvable::parse(line)),
+            Some("requires") => requires.push(line.to_string()),
+            Some(_) => {}
+            None => {
+                let mut parts = line.splitn(2, char::is_whitespace);
+                let Some(key) = parts.next() else {
+                    continue;
+                };
+                let value = parts.next().unwrap_or("").trim();
+                let value = if value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')))
+                {
+                    &value[1..value.len() - 1]
+                } else {
+                    value
+                };
+                match key {
+                    "name" => name = Some(value.to_string()),
+                    "version" => version = Some(value.to_string()),
+                    "architecture" => architecture = Some(value.to_string()),
+                    _ => {}
+                }
+            }
         }
     }
+
+    let name = name.or_else(|| package.name.clone())?;
+    let architecture = architecture
+        .or_else(|| package.architecture.clone())
+        .unwrap_or_else(|| "unknown".to_string());
     let hpkg_name = path.file_name()?.to_string_lossy().to_string();
     let (version, revision) = split_version_revision(&version?);
     Some(PackageRecord {
-        name: name?,
+        name,
         version,
         revision,
-        architecture: architecture.unwrap_or_else(|| "unknown".to_string()),
+        architecture,
         provides,
         requires,
         build_requires: Vec::new(),
@@ -772,52 +809,6 @@ pub fn read_hpkg_record(path: &Path, package_command: &Path) -> Option<PackageRe
         extension: None,
         present: true,
     })
-}
-
-/// Build a `package list -i` command with the tool's sibling library
-/// directories on the loader search path.
-///
-/// Buildtools installed under a prefix (for example `/usr/local/bin/package`
-/// with libraries in `/usr/local/lib`) can carry a RUNPATH from the build host
-/// that does not match the installed location. Without this, metadata
-/// inspection silently fails and system packages are mistaken for missing
-/// dependencies, producing bogus circular dependency plans.
-fn package_tool_command(package_command: &Path, hpkg: &Path) -> Command {
-    let mut command = Command::new(package_command);
-    command.arg("list").arg("-i").arg(hpkg);
-
-    let executable = std::fs::canonicalize(package_command)
-        .or_else(|_| std::path::absolute(package_command))
-        .unwrap_or_else(|_| package_command.to_path_buf());
-    let library_dirs = package_tool_library_dirs(&executable);
-    if library_dirs.is_empty() {
-        return command;
-    }
-
-    for variable in ["LD_LIBRARY_PATH", "LIBRARY_PATH"] {
-        let mut paths = library_dirs.clone();
-        if let Some(existing) = std::env::var_os(variable) {
-            paths.extend(
-                std::env::split_paths(&existing)
-                    .filter(|path| !path.as_os_str().is_empty()),
-            );
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            command.env(variable, joined);
-        }
-    }
-    command
-}
-
-fn package_tool_library_dirs(executable: &Path) -> Vec<PathBuf> {
-    let Some(prefix) = executable.parent().and_then(Path::parent) else {
-        return Vec::new();
-    };
-    ["lib", "lib64"]
-        .into_iter()
-        .map(|name| prefix.join(name))
-        .filter(|directory| directory.is_dir())
-        .collect()
 }
 
 /// The `package` tool reports the Haiku package version as `version-revision`.
@@ -1107,47 +1098,41 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn hpkg_metadata_finds_package_tool_sibling_libraries() {
-        use std::os::unix::fs::PermissionsExt;
+    fn hpkg_metadata_is_read_natively_from_package_info() {
+        use hpkg::hpkg_common::{ARCH_X86_64, B_HPKG_COMPRESSION_NONE};
+        use hpkg::package_writer::PackageWriter;
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let bin = temp.path().join("bin");
-        let lib = temp.path().join("lib");
-        std::fs::create_dir_all(&bin).expect("create bin");
-        std::fs::create_dir_all(&lib).expect("create lib");
-        let tool = bin.join("package");
-        let script = format!(
-            r#"#!/bin/sh
-case ":$LD_LIBRARY_PATH:$LIBRARY_PATH:" in
-  *":{lib}:"*) ;;
-  *) echo "missing library search path" >&2; exit 1 ;;
-esac
-cat <<'EOF'
-package-attributes:
-	name: automake
-	version: 1.18.1-1
-	architecture: x86_64
-	provides: cmd:aclocal = 1.18.1 (compatible >= 1.13)
-EOF
-"#,
-            lib = lib.display()
-        );
-        std::fs::write(&tool, script).expect("write fake package tool");
-        let mut permissions = std::fs::metadata(&tool).expect("stat tool").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&tool, permissions).expect("make tool executable");
-
         let hpkg = temp.path().join("automake-1.18.1-1-x86_64.hpkg");
-        std::fs::write(&hpkg, b"").expect("write fake hpkg");
+        let mut writer = PackageWriter::new(&hpkg);
+        writer
+            .set_name("automake")
+            .set_summary("A tool for generating Makefile.in")
+            .set_architecture(ARCH_X86_64)
+            .set_compression(B_HPKG_COMPRESSION_NONE);
+        writer.add_file(
+            ".PackageInfo",
+            b"name\t\t\tautomake\n\
+              version\t\t\t1.18.1-1\n\
+              architecture\t\tx86_64\n\
+              provides {\n\
+              \tcmd:aclocal = 1.18.1 compat >= 1.13\n\
+              }\n\
+              requires {\n\
+              \thaiku\n\
+              }\n",
+        );
+        writer.finish().expect("write hpkg");
 
-        let record = read_hpkg_record(&hpkg, &tool).expect("read package record");
+        let record = read_hpkg_record(&hpkg).expect("read package record");
         assert_eq!(record.name, "automake");
         assert_eq!(record.version, "1.18.1");
         assert_eq!(record.revision, 1);
+        assert_eq!(record.architecture, "x86_64");
         assert!(record.present);
         assert!(record.matches(&expression("cmd:aclocal")));
+        assert_eq!(record.requires, vec!["haiku".to_string()]);
         assert_eq!(
             record.hpkg_name.as_deref(),
             Some("automake-1.18.1-1-x86_64.hpkg")

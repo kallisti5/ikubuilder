@@ -19,3 +19,4 @@ walkdir.workspace = true
 regex.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
+hpkg.workspace = true
