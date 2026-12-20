@@ -12,7 +12,7 @@ use crate::architecture::Arch;
 use crate::config::Config;
 use crate::dependency::{
     present_records, read_hpkg_record, revisioned_name_from_hpkg, BuildGraph, BuildPlanItem,
-    PackageRecord, ProvidesIndex, Resolvable, ResolvableExpression,
+    DependencyAnalysis, PackageRecord, ProvidesIndex, Resolvable, ResolvableExpression,
 };
 use crate::error::{Context, Error, Result};
 use crate::platform::Platform;
@@ -853,6 +853,26 @@ impl Repository {
         let plan = graph.resolve(targets)?;
         progress(&format!("resolved build order: {} port(s)", plan.len()));
         Ok(plan)
+    }
+
+    /// Analyze dependency loops and unresolved requirements for the requested
+    /// ports. An empty target list analyzes all active ports.
+    pub fn analyze_dependencies(&self, targets: &[String]) -> Result<DependencyAnalysis> {
+        let ports = self.active_ports_with_progress(&mut |_| {})?;
+        let mut available = self.available_packages();
+        let mut implicit = self.platform.implicit_provides(true);
+        implicit.extend(self.platform.implicit_provides(false));
+        let extra = self.present_records_with_progress(&mut |_| {});
+        for record in &extra {
+            available.insert(record.revisioned_name());
+        }
+        let graph = BuildGraph::new(&ports, extra, available, implicit);
+        let effective_targets: Vec<String> = if targets.is_empty() {
+            ports.iter().map(|port| port.name.clone()).collect()
+        } else {
+            targets.to_vec()
+        };
+        graph.analyze(&effective_targets)
     }
 
     /// Check every recipe in the tree, returning `(port id, error)` pairs.

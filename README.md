@@ -170,6 +170,10 @@ The buildmaster checks its ports-tree git checkout every 15 minutes by default
 (`--sync-interval 900`): it fast-forwards the tree, refreshes its recipe and
 version indexes, and enqueues ports changed since the last processed revision.
 
+Pass `--mcp` to optionally expose an MCP JSON-RPC endpoint at `/mcp` for agents
+to analyze dependency loops, recommend bootstrap packages, schedule builds and
+inspect buildmaster status.
+
 Enqueue work from the dashboard or the API:
 
 ```sh

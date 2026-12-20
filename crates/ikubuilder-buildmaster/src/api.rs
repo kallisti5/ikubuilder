@@ -36,8 +36,8 @@ pub struct AppState {
 }
 
 /// The axum application.
-pub fn router(app: AppState) -> Router {
-    Router::new()
+pub fn router(app: AppState, mcp_enabled: bool) -> Router {
+    let mut router = Router::new()
         .route("/", get(index))
         .route("/healthz", get(healthz))
         .route("/api/v1/status", get(status))
@@ -51,16 +51,20 @@ pub fn router(app: AppState) -> Router {
         .route("/api/v1/packages/{name}", get(get_package))
         .route("/api/v1/jobs/{id}/complete", post(complete))
         .route("/api/v1/system-packages", get(list_system_packages))
-        .route("/api/v1/enqueue", post(enqueue))
+        .route("/api/v1/enqueue", post(enqueue));
+    if mcp_enabled {
+        router = router.route("/mcp", post(crate::mcp::handle_mcp));
+    }
+    router
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(app)
 }
 
 /// A handler error.
 #[derive(Debug)]
-struct ApiFailure {
-    status: StatusCode,
-    message: String,
+pub(crate) struct ApiFailure {
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
 }
 
 impl ApiFailure {
@@ -104,7 +108,7 @@ impl From<tokio::task::JoinError> for ApiFailure {
     }
 }
 
-fn authorize(
+pub(crate) fn authorize(
     app: &AppState,
     headers: &HeaderMap,
     body_token: Option<&str>,
@@ -503,7 +507,7 @@ async fn enqueue(
     Ok(Json(enqueue_request(&app, request).await?))
 }
 
-async fn enqueue_request(
+pub(crate) async fn enqueue_request(
     app: &AppState,
     request: EnqueueRequest,
 ) -> Result<EnqueueResponse, ApiFailure> {

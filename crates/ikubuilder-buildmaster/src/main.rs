@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 
 mod api;
 mod artifact;
+mod mcp;
 mod scheduler;
 mod state;
 
@@ -62,6 +63,10 @@ struct Args {
     /// Seconds between automatic git pulls and changed-port builds (0 disables).
     #[arg(long, default_value_t = 900)]
     sync_interval: u64,
+
+    /// Expose the optional Model Context Protocol endpoint at /mcp.
+    #[arg(long)]
+    mcp: bool,
 
     /// Enqueue every active port immediately after startup.
     #[arg(long)]
@@ -153,15 +158,16 @@ async fn main() -> Result<()> {
         api::spawn_lease_ticker(app_state.clone(), args.heartbeat_timeout, args.max_attempts);
     let _tree_ticker = api::spawn_tree_sync_ticker(app_state.clone(), args.sync_interval);
 
-    let app = api::router(app_state.clone());
+    let app = api::router(app_state.clone(), args.mcp);
     let listener = TcpListener::bind(&args.bind)
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     tracing::info!(
-        "buildmaster listening on http://{} (tree {}, sync every {}s)",
+        "buildmaster listening on http://{} (tree {}, sync every {}s, MCP {})",
         args.bind,
         repository.config.tree_path.display(),
-        args.sync_interval
+        args.sync_interval,
+        if args.mcp { "enabled at /mcp" } else { "disabled" }
     );
 
     axum::serve(listener, app)

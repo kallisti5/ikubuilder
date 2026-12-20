@@ -57,6 +57,7 @@ Flags:
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
 | `--sync-interval` | seconds between automatic git pulls and changed-port builds (default 900; 0 disables) |
+| `--mcp` | expose the optional Model Context Protocol JSON-RPC endpoint at `/mcp` |
 | `--everything-on-start` | enqueue all active ports immediately |
 
 The server overrides `PACKAGES_PATH` and `REPOSITORY_PATH` from the
@@ -185,11 +186,42 @@ The server expires builders that have not heartbeat within
 Jobs are never silently lost: a terminal state is visible in the dashboard and
 in `state.db`.
 
+### Optional MCP endpoint
+
+Start the server with `--mcp` to expose a stateless MCP (Model Context Protocol)
+JSON-RPC 2.0 endpoint at `POST /mcp`. It uses the same bearer-token
+authentication as the HTTP API when `--token` is configured, and implements the
+Streamable HTTP JSON request/response flow for `initialize`, `ping`,
+`tools/list` and `tools/call`.
+
+Available tools:
+
+* `analyze_dependency_cycles` — find circular build-dependency paths for
+  specified ports or all active ports, including cycle edges and candidate
+  packages that could break each loop.
+* `recommend_dependency_resolution` — aggregate candidate prebuilt packages
+  that could be seeded into the system-packages directory to break bootstrap
+  cycles.
+* `schedule_builds` — enqueue `ports`, `everything` or `changed` builds using
+  the same planning and scheduler path as `POST /api/v1/enqueue`.
+* `get_build_status` — return job counts, builders, active jobs and recent
+  terminal jobs.
+
+Example MCP request:
+
+```sh
+curl -s -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
 ## Security
 
 * Bind to a private interface or put the server behind a TLS-terminating proxy.
 * Set `--token`; all builder endpoints and `POST /api/v1/enqueue` then require
-  `Authorization: Bearer <token>` or `X-Ikubuilder-Token`.
+  `Authorization: Bearer <token>` or `X-Ikubuilder-Token`. The optional `/mcp`
+  endpoint uses the same token check.
 * The dashboard is read-only by default; it prompts for the token before posting
   an enqueue request.
 * Do not expose the package store directly; builders fetch through the

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::package::{DependencyInfo, Package, PackageArtifact};
@@ -297,6 +298,31 @@ pub struct DependencyArtifact {
     pub present: bool,
 }
 
+/// A package that could be pre-seeded to break a dependency cycle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CycleBreakCandidate {
+    pub package: String,
+    pub revisioned_name: String,
+    pub hpkg_name: Option<String>,
+    pub satisfies: String,
+    pub required_by: String,
+}
+
+/// One circular dependency path found by [`BuildGraph::analyze`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DependencyCycle {
+    pub ports: Vec<String>,
+    pub edges: Vec<String>,
+    pub candidates: Vec<CycleBreakCandidate>,
+}
+
+/// Result of analyzing a dependency graph without stopping at the first error.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DependencyAnalysis {
+    pub cycles: Vec<DependencyCycle>,
+    pub unresolved: Vec<String>,
+}
+
 /// Compute an ordered build plan for the given targets.
 pub struct BuildGraph<'a> {
     ports: &'a [Port],
@@ -357,6 +383,116 @@ impl<'a> BuildGraph<'a> {
         }
 
         Ok(resolved)
+    }
+
+    /// Analyze the graph for all reachable dependency cycles and unresolved
+    /// requirements instead of stopping at the first cycle.
+    pub fn analyze(&self, targets: &[String]) -> Result<DependencyAnalysis> {
+        let mut analysis = DependencyAnalysis::default();
+        let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
+        let mut stack: Vec<AnalysisFrame> = Vec::new();
+        let mut seen_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+        for target in targets {
+            let port_id = self.resolve_port_id(target)?;
+            self.analyze_visit(
+                &port_id,
+                true,
+                None,
+                &mut state,
+                &mut stack,
+                &mut analysis,
+                &mut seen_cycles,
+            )?;
+        }
+
+        analysis.unresolved.sort();
+        analysis.unresolved.dedup();
+        Ok(analysis)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_visit(
+        &self,
+        port_id: &str,
+        is_root: bool,
+        via: Option<AnalysisEdge>,
+        state: &mut BTreeMap<String, VisitState>,
+        stack: &mut Vec<AnalysisFrame>,
+        analysis: &mut DependencyAnalysis,
+        seen_cycles: &mut BTreeSet<Vec<String>>,
+    ) -> Result<()> {
+        match state.get(port_id) {
+            Some(VisitState::Done) => return Ok(()),
+            Some(VisitState::Visiting) => {
+                if let Some(edge) = via.as_ref() {
+                    record_analysis_cycle(stack, edge, port_id, analysis, seen_cycles);
+                }
+                return Ok(());
+            }
+            None => {}
+        }
+        state.insert(port_id.to_string(), VisitState::Visiting);
+        stack.push(AnalysisFrame {
+            port_id: port_id.to_string(),
+            via,
+        });
+
+        let position = *self
+            .port_by_id
+            .get(port_id)
+            .ok_or_else(|| Error::Resolution(format!("unknown port '{}'", port_id)))?;
+        let port = &self.ports[position];
+
+        for requirement in requirements_for(port, is_root) {
+            let expression = ResolvableExpression::parse(&requirement.value, false);
+            if expression.name.is_empty() || self.implicit.contains(&expression.name) {
+                continue;
+            }
+
+            if let Some(provider) = self.index.find(&expression) {
+                if provider.port_id.as_deref() == Some(port_id) || self.is_present(&provider) {
+                    continue;
+                }
+                if let Some(provider_port_id) = &provider.port_id {
+                    let edge = AnalysisEdge {
+                        from: port_id.to_string(),
+                        to: provider_port_id.clone(),
+                        requirement: requirement.clone(),
+                        provider: provider.revisioned_name(),
+                        provider_package: provider.name.clone(),
+                        provider_hpkg: provider.hpkg_name.clone(),
+                    };
+                    self.analyze_visit(
+                        provider_port_id,
+                        false,
+                        Some(edge),
+                        state,
+                        stack,
+                        analysis,
+                        seen_cycles,
+                    )?;
+                } else {
+                    analysis.unresolved.push(format!(
+                        "requirement '{}' of '{}' ({}) is not available and cannot be built",
+                        expression,
+                        port_id,
+                        requirement.source()
+                    ));
+                }
+            } else if !self.is_available(&expression.name) {
+                analysis.unresolved.push(format!(
+                    "requirement '{}' of '{}' ({}) could not be resolved",
+                    expression,
+                    port_id,
+                    requirement.source()
+                ));
+            }
+        }
+
+        state.insert(port_id.to_string(), VisitState::Done);
+        stack.pop();
+        Ok(())
     }
 
     fn resolve_port_id(&self, target: &str) -> Result<String> {
@@ -580,6 +716,104 @@ impl Requirement {
             _ => format!("{} of package '{}'", self.kind, self.package),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct AnalysisFrame {
+    port_id: String,
+    via: Option<AnalysisEdge>,
+}
+
+#[derive(Debug, Clone)]
+struct AnalysisEdge {
+    from: String,
+    to: String,
+    requirement: Requirement,
+    provider: String,
+    provider_package: String,
+    provider_hpkg: Option<String>,
+}
+
+impl fmt::Display for AnalysisEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} requires '{}' ({}) -> {} (matched package '{}')",
+            self.from, self.requirement.value, self.requirement.source(), self.to, self.provider
+        )
+    }
+}
+
+fn record_analysis_cycle(
+    stack: &[AnalysisFrame],
+    closing: &AnalysisEdge,
+    port_id: &str,
+    analysis: &mut DependencyAnalysis,
+    seen_cycles: &mut BTreeSet<Vec<String>>,
+) {
+    let Some(cycle_start) = stack.iter().position(|frame| frame.port_id == port_id) else {
+        return;
+    };
+    let cycle = &stack[cycle_start..];
+    let mut ports: Vec<String> = cycle.iter().map(|frame| frame.port_id.clone()).collect();
+    let key = canonical_cycle_key(&ports);
+    if !seen_cycles.insert(key) {
+        return;
+    }
+    ports.push(port_id.to_string());
+
+    let mut edges = Vec::new();
+    let mut candidates: Vec<CycleBreakCandidate> = Vec::new();
+    let mut candidate_packages: BTreeSet<String> = BTreeSet::new();
+    for frame in &cycle[1..] {
+        if let Some(edge) = &frame.via {
+            edges.push(edge.to_string());
+            push_cycle_candidate(edge, &mut candidates, &mut candidate_packages);
+        }
+    }
+    edges.push(closing.to_string());
+    push_cycle_candidate(closing, &mut candidates, &mut candidate_packages);
+
+    analysis.cycles.push(DependencyCycle {
+        ports,
+        edges,
+        candidates,
+    });
+}
+
+fn push_cycle_candidate(
+    edge: &AnalysisEdge,
+    candidates: &mut Vec<CycleBreakCandidate>,
+    seen_packages: &mut BTreeSet<String>,
+) {
+    if !seen_packages.insert(edge.provider_package.clone()) {
+        return;
+    }
+    candidates.push(CycleBreakCandidate {
+        package: edge.provider_package.clone(),
+        revisioned_name: edge.provider.clone(),
+        hpkg_name: edge.provider_hpkg.clone(),
+        satisfies: edge.requirement.value.clone(),
+        required_by: edge.from.clone(),
+    });
+}
+
+fn canonical_cycle_key(nodes: &[String]) -> Vec<String> {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut best: Option<Vec<String>> = None;
+    for rotation in 0..nodes.len() {
+        let candidate: Vec<String> = nodes[rotation..]
+            .iter()
+            .chain(nodes[..rotation].iter())
+            .cloned()
+            .collect();
+        if best.as_ref().is_none_or(|current| candidate < *current) {
+            best = Some(candidate);
+        }
+    }
+    best.unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1288,125 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
             .produces
             .iter()
             .any(|artifact| artifact.name == "foo_source" && artifact.extension == "source"));
+    }
+
+    #[test]
+    fn analyze_reports_cycles_and_break_candidates() {
+        use crate::architecture::Arch;
+        use crate::config::Config;
+        use crate::platform::{Platform, PlatformKind};
+        use crate::port::PortOptions;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let tree = temp.path().join("tree");
+        let a_dir = tree.join("dev-libs/a");
+        let b_dir = tree.join("dev-libs/b");
+        std::fs::create_dir_all(&a_dir).expect("create a dir");
+        std::fs::create_dir_all(&b_dir).expect("create b dir");
+        std::fs::write(
+            a_dir.join("a-1.0.recipe"),
+            r#"
+SUMMARY="Example tool package alpha"
+DESCRIPTION="Example tool package alpha description"
+HOMEPAGE="https://example.com/a"
+COPYRIGHT="2026 Test"
+LICENSE="MIT"
+REVISION="1"
+ARCHITECTURES="x86_64"
+PROVIDES="
+	a = 1.0
+	cmd:afoo = 1.0
+	"
+BUILD_PREREQUIRES="cmd:bfoo"
+SOURCE_URI="https://example.com/a-1.0.tar.gz"
+CHECKSUM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+"#,
+        )
+        .expect("write a recipe");
+        std::fs::write(
+            b_dir.join("b-1.0.recipe"),
+            r#"
+SUMMARY="Example tool package beta"
+DESCRIPTION="Example tool package beta description"
+HOMEPAGE="https://example.com/b"
+COPYRIGHT="2026 Test"
+LICENSE="MIT"
+REVISION="1"
+ARCHITECTURES="x86_64"
+PROVIDES="
+	b = 1.0
+	cmd:bfoo = 1.0
+	"
+BUILD_PREREQUIRES="cmd:afoo"
+SOURCE_URI="https://example.com/b-1.0.tar.gz"
+CHECKSUM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+"#,
+        )
+        .expect("write b recipe");
+
+        let config = Config::for_builder(
+            tree,
+            temp.path().join("work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        let mut a = Port::new(
+            &config,
+            &platform,
+            PortOptions::default(),
+            "a",
+            "1.0",
+            "dev-libs",
+            &a_dir,
+            None,
+            None,
+        );
+        a.parse().expect("parse a");
+        let mut b = Port::new(
+            &config,
+            &platform,
+            PortOptions::default(),
+            "b",
+            "1.0",
+            "dev-libs",
+            &b_dir,
+            None,
+            None,
+        );
+        b.parse().expect("parse b");
+
+        let ports = vec![a, b];
+        let graph = BuildGraph::new(
+            &ports,
+            Vec::new(),
+            BTreeSet::new(),
+            platform.implicit_provides(true),
+        );
+        let analysis = graph
+            .analyze(&["a-1.0".to_string()])
+            .expect("analyze graph");
+        assert_eq!(analysis.cycles.len(), 1);
+        let cycle = &analysis.cycles[0];
+        assert_eq!(cycle.ports, vec!["a-1.0", "b-1.0", "a-1.0"]);
+        assert_eq!(cycle.edges.len(), 2);
+        let packages: BTreeSet<&str> = cycle
+            .candidates
+            .iter()
+            .map(|candidate| candidate.package.as_str())
+            .collect();
+        assert!(packages.contains("a"));
+        assert!(packages.contains("b"));
     }
 
     #[test]
