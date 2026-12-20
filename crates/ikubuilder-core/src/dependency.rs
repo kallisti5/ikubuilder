@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -730,16 +730,8 @@ pub fn present_records(packages_dir: &std::path::Path) -> Vec<PackageRecord> {
 ///
 /// This is used for system packages and for packages that were uploaded to the
 /// buildmaster without a `.DependencyInfo` sidecar.
-pub fn read_hpkg_record(
-    path: &std::path::Path,
-    package_command: &std::path::Path,
-) -> Option<PackageRecord> {
-    let output = Command::new(package_command)
-        .arg("list")
-        .arg("-i")
-        .arg(path)
-        .output()
-        .ok()?;
+pub fn read_hpkg_record(path: &Path, package_command: &Path) -> Option<PackageRecord> {
+    let output = package_tool_command(package_command, path).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -780,6 +772,52 @@ pub fn read_hpkg_record(
         extension: None,
         present: true,
     })
+}
+
+/// Build a `package list -i` command with the tool's sibling library
+/// directories on the loader search path.
+///
+/// Buildtools installed under a prefix (for example `/usr/local/bin/package`
+/// with libraries in `/usr/local/lib`) can carry a RUNPATH from the build host
+/// that does not match the installed location. Without this, metadata
+/// inspection silently fails and system packages are mistaken for missing
+/// dependencies, producing bogus circular dependency plans.
+fn package_tool_command(package_command: &Path, hpkg: &Path) -> Command {
+    let mut command = Command::new(package_command);
+    command.arg("list").arg("-i").arg(hpkg);
+
+    let executable = std::fs::canonicalize(package_command)
+        .or_else(|_| std::path::absolute(package_command))
+        .unwrap_or_else(|_| package_command.to_path_buf());
+    let library_dirs = package_tool_library_dirs(&executable);
+    if library_dirs.is_empty() {
+        return command;
+    }
+
+    for variable in ["LD_LIBRARY_PATH", "LIBRARY_PATH"] {
+        let mut paths = library_dirs.clone();
+        if let Some(existing) = std::env::var_os(variable) {
+            paths.extend(
+                std::env::split_paths(&existing)
+                    .filter(|path| !path.as_os_str().is_empty()),
+            );
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env(variable, joined);
+        }
+    }
+    command
+}
+
+fn package_tool_library_dirs(executable: &Path) -> Vec<PathBuf> {
+    let Some(prefix) = executable.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    ["lib", "lib64"]
+        .into_iter()
+        .map(|name| prefix.join(name))
+        .filter(|directory| directory.is_dir())
+        .collect()
 }
 
 /// The `package` tool reports the Haiku package version as `version-revision`.
@@ -1066,6 +1104,53 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
             "circular dependency: a-1.0 -> b-2.0 -> a-1.0\n  \
              a-1.0 requires 'cmd:b' (BUILD_PREREQUIRES of package 'a') -> b-2.0 (matched package 'b-2.0-1')\n  \
              b-2.0 requires 'lib:liba' (REQUIRES of package 'b') -> a-1.0 (matched package 'a-1.0-1')"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hpkg_metadata_finds_package_tool_sibling_libraries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bin = temp.path().join("bin");
+        let lib = temp.path().join("lib");
+        std::fs::create_dir_all(&bin).expect("create bin");
+        std::fs::create_dir_all(&lib).expect("create lib");
+        let tool = bin.join("package");
+        let script = format!(
+            r#"#!/bin/sh
+case ":$LD_LIBRARY_PATH:$LIBRARY_PATH:" in
+  *":{lib}:"*) ;;
+  *) echo "missing library search path" >&2; exit 1 ;;
+esac
+cat <<'EOF'
+package-attributes:
+	name: automake
+	version: 1.18.1-1
+	architecture: x86_64
+	provides: cmd:aclocal = 1.18.1 (compatible >= 1.13)
+EOF
+"#,
+            lib = lib.display()
+        );
+        std::fs::write(&tool, script).expect("write fake package tool");
+        let mut permissions = std::fs::metadata(&tool).expect("stat tool").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&tool, permissions).expect("make tool executable");
+
+        let hpkg = temp.path().join("automake-1.18.1-1-x86_64.hpkg");
+        std::fs::write(&hpkg, b"").expect("write fake hpkg");
+
+        let record = read_hpkg_record(&hpkg, &tool).expect("read package record");
+        assert_eq!(record.name, "automake");
+        assert_eq!(record.version, "1.18.1");
+        assert_eq!(record.revision, 1);
+        assert!(record.present);
+        assert!(record.matches(&expression("cmd:aclocal")));
+        assert_eq!(
+            record.hpkg_name.as_deref(),
+            Some("automake-1.18.1-1-x86_64.hpkg")
         );
     }
 }
