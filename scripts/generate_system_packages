@@ -20,7 +20,7 @@ WORK=~/.tmp/generated.$ARCH
 rm -rf ${WORK}
 mkdir -p ${WORK}
 
-if [ "${IKU_BRANCH}" == "master" ]; then
+if [ "${IKU_BRANCH}" == "master" || "${IKU_BRANCH}" == "main" ]; then
 	echo "Warning: 'iku branch is the master/main branch, you likely don't want this!"
 fi
 if [ "${BUILDTOOLS_BRANCH}" == "master" ]; then
@@ -69,7 +69,7 @@ cp "$WORK"/download/*.hpkg .
 
 cd ~/.tmp
 rm -f ~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz
-tar cvzf ~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz haiku-${IKU_BRANCH}-$ARCH
+tar cvzf ~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz ${IKU_DISTRO}-${IKU_BRANCH}-$ARCH
 
 echo "~/.tmp/${IKU_DISTRO}-${IKU_BRANCH}-${IKU_REV}-$ARCH.tar.gz is ready for the ikubuilder buildmaster"
 echo "Extract into system-packages-root/$ARCH"
