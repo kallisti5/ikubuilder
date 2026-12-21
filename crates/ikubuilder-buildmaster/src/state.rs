@@ -198,7 +198,7 @@ struct StoreInner {
 
 /// Filesystem layout of a buildmaster instance.
 pub struct Store {
-    pub packages_dir: PathBuf,
+    pub repositories_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub repository_dir: PathBuf,
     pub staging_dir: PathBuf,
@@ -231,19 +231,20 @@ impl Store {
         legacy_architecture: Option<&str>,
     ) -> ikubuilder_core::Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let packages_dir = data_dir.join("packages");
+        let repositories_dir = data_dir.join("repositories");
         let logs_dir = data_dir.join("logs");
         let repository_dir = data_dir.join("repository");
         let staging_dir = data_dir.join("staging");
         for directory in [
             &data_dir,
-            &packages_dir,
+            &repositories_dir,
             &logs_dir,
             &repository_dir,
             &staging_dir,
         ] {
             fs::create_dir_all(directory).map_err(ikubuilder_core::Error::Io)?;
         }
+        migrate_legacy_packages(&data_dir, &repositories_dir)?;
 
         let db_path = data_dir.join(DATABASE_FILE);
         let conn = Connection::open(&db_path).db()?;
@@ -260,7 +261,7 @@ impl Store {
 
         Ok(Store {
             db_path,
-            packages_dir,
+            repositories_dir,
             logs_dir,
             repository_dir,
             staging_dir,
@@ -312,31 +313,48 @@ impl Store {
         }
     }
 
-    /// Scan the packages directory for revisioned package names grouped by
-    /// package architecture.
+    pub fn packages_dir_for(&self, architecture: &str) -> PathBuf {
+        self.repositories_dir
+            .join(architecture_key(architecture))
+            .join("packages")
+    }
+
+    /// Scan the architecture package directories for revisioned package names
+    /// grouped by package architecture.
     pub fn scan_available(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut available: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let Ok(entries) = fs::read_dir(&self.packages_dir) else {
+        let Ok(architectures) = fs::read_dir(&self.repositories_dir) else {
             return available;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".hpkg") {
-                let Some(architecture) = architecture_from_hpkg(&name) else {
+        for architecture_entry in architectures.flatten() {
+            let repository_dir = architecture_entry.path();
+            if !repository_dir.is_dir() {
+                continue;
+            }
+            let architecture = architecture_key(&architecture_entry.file_name().to_string_lossy());
+            if validate_architecture_component(&architecture).is_err() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(repository_dir.join("packages")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
                     continue;
-                };
-                if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
-                    available
-                        .entry(architecture)
-                        .or_default()
-                        .insert(revisioned);
                 }
-            } else if name.ends_with(".DependencyInfo") {
-                if let Ok(info) = DependencyInfo::read(&entry.path()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".hpkg") {
+                    if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
+                        available
+                            .entry(architecture.clone())
+                            .or_default()
+                            .insert(revisioned);
+                    }
+                } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
                     available
-                        .entry(architecture_key(&info.architecture))
+                        .entry(architecture.clone())
                         .or_default()
-                        .insert(info.revisioned_name());
+                        .insert(revisioned.to_string());
                 }
             }
         }
@@ -345,7 +363,14 @@ impl Store {
 
     pub fn artifact_path(&self, name: &str) -> ikubuilder_core::Result<PathBuf> {
         validate_artifact_name(name)?;
-        Ok(self.packages_dir.join(name))
+        let architecture = architecture_from_hpkg(name).ok_or_else(|| {
+            ikubuilder_core::Error::msg(format!(
+                "artifact '{}' has no package architecture suffix",
+                name
+            ))
+        })?;
+        validate_architecture_component(&architecture)?;
+        Ok(self.packages_dir_for(&architecture).join(name))
     }
 
     pub fn staged_artifact_path(
@@ -1418,6 +1443,109 @@ fn upsert_run(conn: &Connection, run: &BuildRun) -> ikubuilder_core::Result<()> 
     Ok(())
 }
 
+fn validate_architecture_component(architecture: &str) -> ikubuilder_core::Result<()> {
+    if architecture.is_empty()
+        || !architecture
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ikubuilder_core::Error::msg(format!(
+            "invalid package architecture '{}'",
+            architecture
+        )));
+    }
+    Ok(())
+}
+
+fn migrate_legacy_packages(
+    data_dir: &Path,
+    repositories_dir: &Path,
+) -> ikubuilder_core::Result<()> {
+    let legacy_packages = data_dir.join("packages");
+    if !legacy_packages.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&legacy_packages).map_err(ikubuilder_core::Error::Io)?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            migrate_legacy_package_file(&path, repositories_dir)?;
+        } else if path.is_dir() {
+            let Ok(files) = fs::read_dir(&path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let file_path = file.path();
+                if file_path.is_file() {
+                    migrate_legacy_package_file(&file_path, repositories_dir)?;
+                }
+            }
+            let _ = fs::remove_dir(&path);
+        }
+    }
+    let _ = fs::remove_dir(&legacy_packages);
+    Ok(())
+}
+
+fn migrate_legacy_package_file(
+    path: &Path,
+    repositories_dir: &Path,
+) -> ikubuilder_core::Result<()> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let name = name.to_string();
+    let architecture = if name.ends_with(".hpkg") {
+        match architecture_from_hpkg(&name) {
+            Some(architecture) => architecture,
+            None => {
+                tracing::warn!(
+                    "leaving package with unparseable architecture at {}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        }
+    } else if name.ends_with(".DependencyInfo") {
+        match DependencyInfo::read(path) {
+            Ok(info) => architecture_key(&info.architecture),
+            Err(error) => {
+                tracing::warn!(
+                    "leaving dependency info {} unmigrated: {}",
+                    path.display(),
+                    error
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        return Ok(());
+    };
+    validate_architecture_component(&architecture)?;
+    let packages_dir = repositories_dir.join(&architecture).join("packages");
+    fs::create_dir_all(&packages_dir).map_err(ikubuilder_core::Error::Io)?;
+    let target = packages_dir.join(&name);
+    if target.exists() {
+        tracing::warn!(
+            "leaving legacy package {} unmigrated because {} already exists",
+            path.display(),
+            target.display()
+        );
+        return Ok(());
+    }
+    fs::rename(path, &target).or_else(|_| {
+        fs::copy(path, &target).map_err(ikubuilder_core::Error::Io)?;
+        fs::remove_file(path).map_err(ikubuilder_core::Error::Io)?;
+        Ok::<(), ikubuilder_core::Error>(())
+    })?;
+    tracing::info!(
+        "migrated legacy package {} to repositories/{}/packages/",
+        name,
+        architecture
+    );
+    Ok(())
+}
+
 fn validate_artifact_name(name: &str) -> ikubuilder_core::Result<()> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Err(ikubuilder_core::Error::msg(format!(
@@ -1444,10 +1572,35 @@ mod tests {
     fn scan_available_tracks_package_revision_and_architecture() {
         let dir = temp_dir();
         let store = Store::open(&dir).expect("open test store");
-        fs::write(store.packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
-        fs::write(store.packages_dir.join("foo-1.2-4-x86_64.hpkg"), b"hpkg").unwrap();
-        fs::write(store.packages_dir.join("foo-1.2-4-riscv64.hpkg"), b"hpkg").unwrap();
-        fs::write(store.packages_dir.join("bar-1.0-1-any.hpkg"), b"hpkg").unwrap();
+        fs::create_dir_all(store.packages_dir_for("x86_64")).unwrap();
+        fs::create_dir_all(store.packages_dir_for("riscv64")).unwrap();
+        fs::create_dir_all(store.packages_dir_for("any")).unwrap();
+        fs::write(
+            store
+                .packages_dir_for("x86_64")
+                .join("foo-1.2-3-x86_64.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
+        fs::write(
+            store
+                .packages_dir_for("x86_64")
+                .join("foo-1.2-4-x86_64.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
+        fs::write(
+            store
+                .packages_dir_for("riscv64")
+                .join("foo-1.2-4-riscv64.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
+        fs::write(
+            store.packages_dir_for("any").join("bar-1.0-1-any.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
 
         let available = store.scan_available();
         assert!(available["x86_64"].contains("foo-1.2-3"));
@@ -1455,6 +1608,113 @@ mod tests {
         assert!(!available["x86_64"].contains("foo-1.2"));
         assert!(available["riscv64"].contains("foo-1.2-4"));
         assert!(!available["riscv64"].contains("foo-1.2-3"));
+        assert!(available["any"].contains("bar-1.0-1"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn promote_staged_artifact_uses_architecture_directory() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).expect("open test store");
+        let job_id = Uuid::new_v4();
+        let name = "foo-1.2-3-riscv64.hpkg";
+        store
+            .store_staged_artifact(job_id, 1, name, b"hpkg")
+            .expect("stage artifact");
+        let target = store
+            .promote_staged_artifact(job_id, 1, name)
+            .expect("promote artifact");
+        assert_eq!(target, store.packages_dir_for("riscv64").join(name));
+        assert!(target.is_file());
+        assert!(!store
+            .staged_artifact_path(job_id, 1, name)
+            .expect("staged path")
+            .exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_legacy_flat_packages_into_repository_directories() {
+        let dir = temp_dir();
+        let packages_dir = dir.join("packages");
+        fs::create_dir_all(&packages_dir).expect("create packages dir");
+        fs::write(packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
+        fs::write(packages_dir.join("bar-1.0-1-riscv64.hpkg"), b"hpkg").unwrap();
+        let info = DependencyInfo {
+            name: "baz".to_string(),
+            version: "2.0".to_string(),
+            revision: 1,
+            architecture: "riscv64".to_string(),
+            provides: vec!["baz = 2.0".to_string()],
+            requires: Vec::new(),
+            build_requires: Vec::new(),
+            build_prerequires: Vec::new(),
+            test_requires: Vec::new(),
+        };
+        fs::write(
+            packages_dir.join("baz-2.0-1.DependencyInfo"),
+            serde_json::to_vec(&info).expect("serialize dependency info"),
+        )
+        .unwrap();
+
+        let store = Store::open(&dir).expect("open and migrate store");
+        assert!(!packages_dir.join("foo-1.2-3-x86_64.hpkg").exists());
+        assert!(!packages_dir.join("bar-1.0-1-riscv64.hpkg").exists());
+        assert!(!packages_dir.join("baz-2.0-1.DependencyInfo").exists());
+        assert!(!packages_dir.exists());
+        assert_eq!(
+            store.packages_dir_for("x86_64"),
+            dir.join("repositories/x86_64/packages")
+        );
+        assert!(store
+            .packages_dir_for("x86_64")
+            .join("foo-1.2-3-x86_64.hpkg")
+            .is_file());
+        assert!(store
+            .packages_dir_for("riscv64")
+            .join("bar-1.0-1-riscv64.hpkg")
+            .is_file());
+        assert!(store
+            .packages_dir_for("riscv64")
+            .join("baz-2.0-1.DependencyInfo")
+            .is_file());
+        assert_eq!(
+            store
+                .artifact_path("foo-1.2-3-x86_64.hpkg")
+                .expect("artifact path"),
+            store
+                .packages_dir_for("x86_64")
+                .join("foo-1.2-3-x86_64.hpkg")
+        );
+        let available = store.scan_available();
+        assert!(available["x86_64"].contains("foo-1.2-3"));
+        assert!(available["riscv64"].contains("bar-1.0-1"));
+        assert!(available["riscv64"].contains("baz-2.0-1"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_intermediate_packages_layout_into_repositories() {
+        let dir = temp_dir();
+        let arch_dir = dir.join("packages/riscv64");
+        let any_dir = dir.join("packages/any");
+        fs::create_dir_all(&arch_dir).expect("create legacy arch dir");
+        fs::create_dir_all(&any_dir).expect("create legacy any dir");
+        fs::write(arch_dir.join("foo-1.0-1-riscv64.hpkg"), b"hpkg").unwrap();
+        fs::write(any_dir.join("bar-1.0-1-any.hpkg"), b"hpkg").unwrap();
+
+        let store = Store::open(&dir).expect("open and migrate store");
+        assert!(!dir.join("packages").exists());
+        assert!(dir
+            .join("repositories/riscv64/packages/foo-1.0-1-riscv64.hpkg")
+            .is_file());
+        assert!(dir
+            .join("repositories/any/packages/bar-1.0-1-any.hpkg")
+            .is_file());
+        let available = store.scan_available();
+        assert!(available["riscv64"].contains("foo-1.0-1"));
         assert!(available["any"].contains("bar-1.0-1"));
 
         let _ = fs::remove_dir_all(dir);

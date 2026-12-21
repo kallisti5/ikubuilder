@@ -488,15 +488,31 @@ impl Repository {
         Ok(result.into_iter().collect())
     }
 
+    fn package_directories(&self) -> Vec<PathBuf> {
+        let root = &self.config.packages_path;
+        let mut directories = vec![root.clone()];
+        for architecture in [self.platform.target_architecture.as_str(), Arch::ANY] {
+            let legacy = root.join(architecture);
+            if legacy.is_dir() && !directories.contains(&legacy) {
+                directories.push(legacy.clone());
+            }
+            let repository_packages = legacy.join("packages");
+            if repository_packages.is_dir() && !directories.contains(&repository_packages) {
+                directories.push(repository_packages);
+            }
+        }
+        directories
+    }
+
     /// All package filenames and versioned names currently present for this
     /// repository's target architecture (including architecture-independent
     /// `any` packages).
     pub fn available_packages(&self) -> BTreeSet<String> {
         let mut available = BTreeSet::new();
         let target = self.platform.target_architecture.as_str();
-        let mut directories = vec![self.config.packages_path.clone()];
+        let mut directories = self.package_directories();
         if let Ok(system) = self.platform.find_directory("B_SYSTEM_PACKAGES_DIRECTORY") {
-            if system != self.config.packages_path {
+            if !directories.contains(&system) {
                 directories.push(system);
             }
         }
@@ -535,10 +551,8 @@ impl Repository {
         }
 
         let target_architecture = self.platform.target_architecture.as_str();
-        let mut directories = vec![
-            self.config.repository_path.clone(),
-            self.config.packages_path.clone(),
-        ];
+        let mut directories = vec![self.config.repository_path.clone()];
+        directories.extend(self.package_directories());
         if let Ok(system) = self.platform.find_directory("B_SYSTEM_PACKAGES_DIRECTORY") {
             if !directories.contains(&system) {
                 directories.push(system);
@@ -648,7 +662,9 @@ impl Repository {
         let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
         // Prefer the installed system copy when the same version is also
         // present in the package work directory.
-        collect_hpkg_paths(&self.config.packages_path, target_architecture, &mut paths);
+        for directory in self.package_directories() {
+            collect_hpkg_paths(&directory, target_architecture, &mut paths);
+        }
         let mut system_base = BTreeSet::new();
         if let Some(system_directory) = &system_directory {
             let mut system_paths = BTreeMap::new();
@@ -1117,6 +1133,24 @@ mod tests {
         fs::write(dir.path().join("riscv_only-1.0-1-riscv64.hpkg"), b"hpkg")
             .expect("write riscv package");
         fs::write(dir.path().join("portable-1.0-1-any.hpkg"), b"hpkg").expect("write any package");
+        for (architecture, name) in [
+            ("x86_64", "nested_x86-1.0-1-x86_64.hpkg"),
+            ("riscv64", "nested_riscv-1.0-1-riscv64.hpkg"),
+            ("any", "nested_any-1.0-1-any.hpkg"),
+        ] {
+            let directory = dir.path().join(architecture);
+            fs::create_dir_all(&directory).expect("create architecture dir");
+            fs::write(directory.join(name), b"hpkg").expect("write nested package");
+        }
+        for (architecture, name) in [
+            ("x86_64", "repository_x86-1.0-1-x86_64.hpkg"),
+            ("riscv64", "repository_riscv-1.0-1-riscv64.hpkg"),
+            ("any", "repository_any-1.0-1-any.hpkg"),
+        ] {
+            let directory = dir.path().join(architecture).join("packages");
+            fs::create_dir_all(&directory).expect("create repository packages dir");
+            fs::write(directory.join(name), b"hpkg").expect("write repository package");
+        }
         let mut repository = test_repository(vec![], BTreeMap::new(), BTreeMap::new());
         repository.config.packages_path = dir.path().to_path_buf();
 
@@ -1125,8 +1159,14 @@ mod tests {
         assert!(available.contains("x86_only-1.0-1-x86_64.hpkg"));
         assert!(available.contains("portable-1.0-1"));
         assert!(available.contains("portable-1.0-1-any.hpkg"));
+        assert!(available.contains("nested_x86-1.0-1"));
+        assert!(available.contains("nested_any-1.0-1"));
+        assert!(available.contains("repository_x86-1.0-1"));
+        assert!(available.contains("repository_any-1.0-1"));
         assert!(!available.contains("riscv_only-1.0-1"));
         assert!(!available.contains("riscv_only-1.0-1-riscv64.hpkg"));
+        assert!(!available.contains("nested_riscv-1.0-1"));
+        assert!(!available.contains("repository_riscv-1.0-1"));
     }
 
     #[test]

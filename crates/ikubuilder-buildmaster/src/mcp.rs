@@ -596,7 +596,7 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         )
         .expect("builder config");
         config.output_directory = data_dir.clone();
-        config.packages_path = store.packages_dir.clone();
+        config.packages_path = store.repositories_dir.clone();
         config.repository_path = store.repository_dir.clone();
         let platform = Platform {
             kind: PlatformKind::BuildMaster,

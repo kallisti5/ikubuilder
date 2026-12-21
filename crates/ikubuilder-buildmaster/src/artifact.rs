@@ -8,13 +8,8 @@ use ikubuilder_protocol::ArtifactSpec;
 /// Parse an uploaded package and verify that its embedded metadata matches the
 /// artifact the job was expected to produce.
 pub fn validate_hpkg(path: &Path, artifact: &ArtifactSpec) -> Result<()> {
-    let package = hpkg::package::Package::load(path).map_err(|error| {
-        Error::msg(format!(
-            "invalid hpkg {}: {}",
-            path.display(),
-            error
-        ))
-    })?;
+    let package = hpkg::package::Package::load(path)
+        .map_err(|error| Error::msg(format!("invalid hpkg {}: {}", path.display(), error)))?;
 
     let package_name = package.name.as_deref().ok_or_else(|| {
         Error::msg(format!(
@@ -61,12 +56,8 @@ pub fn validate_hpkg(path: &Path, artifact: &ArtifactSpec) -> Result<()> {
         ))
     })?;
 
-    let info_name = package_info_field(package_info, "name").ok_or_else(|| {
-        Error::msg(format!(
-            "hpkg {} .PackageInfo has no name",
-            path.display()
-        ))
-    })?;
+    let info_name = package_info_field(package_info, "name")
+        .ok_or_else(|| Error::msg(format!("hpkg {} .PackageInfo has no name", path.display())))?;
     if info_name != artifact.name {
         return Err(Error::msg(format!(
             "hpkg {} .PackageInfo name '{}', expected '{}'",
@@ -96,13 +87,12 @@ pub fn validate_hpkg(path: &Path, artifact: &ArtifactSpec) -> Result<()> {
         )));
     }
 
-    let info_architecture =
-        package_info_field(package_info, "architecture").ok_or_else(|| {
-            Error::msg(format!(
-                "hpkg {} .PackageInfo has no architecture",
-                path.display()
-            ))
-        })?;
+    let info_architecture = package_info_field(package_info, "architecture").ok_or_else(|| {
+        Error::msg(format!(
+            "hpkg {} .PackageInfo has no architecture",
+            path.display()
+        ))
+    })?;
     if info_architecture != artifact.architecture {
         return Err(Error::msg(format!(
             "hpkg {} .PackageInfo architecture '{}', expected '{}'",

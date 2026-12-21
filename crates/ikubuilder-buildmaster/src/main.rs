@@ -133,7 +133,7 @@ async fn main() -> Result<()> {
 
     // The buildmaster owns its own package and repository directories.
     config.output_directory = data_dir;
-    config.packages_path = store.packages_dir.clone();
+    config.packages_path = store.repositories_dir.clone();
     config.repository_path = store.repository_dir.clone();
 
     let base_platform = Platform::detect(&config, true)?;

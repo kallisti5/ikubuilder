@@ -77,9 +77,19 @@ configuration so that everything lives under `--data-dir`.
   state.db-wal      SQLite write-ahead log (present while the server is running)
   state.db-shm      SQLite shared-memory index (present while the server is running)
   logs/             <job-id>.log, append-only build logs
-  packages/         uploaded .hpkg files (the canonical package store)
-  repository/       dependency sidecars and (future) published repositories
+  repository/       shared recipe caches and dependency metadata
+  repositories/     per-architecture package repositories
+    <architecture>/
+      packages/     canonical .hpkg files for that architecture
+    any/
+      packages/     architecture-independent .hpkg files
 ```
+
+Buildmaster package files live under `repositories/<architecture>/packages/`
+(or `repositories/any/packages/` for architecture-independent packages), ready
+to sit beside future per-architecture repository metadata. On startup, legacy
+flat `packages/*` files and the intermediate `packages/<architecture>/*` layout
+are migrated into `repositories/<architecture>/packages/`.
 
 Scheduler state is stored in a normalized SQLite database with WAL mode enabled.
 Each mutation commits a transaction containing only the changed rows, so
@@ -274,7 +284,7 @@ curl -s -X POST http://localhost:8080/mcp \
 5. Enqueue `changed` from a timer or CI job, or `everything` for a full run.
 6. Watch `build_status`, counts and per-job logs in the dashboard.
 7. Back up `state.db` (using `sqlite3 state.db ".backup backup.db"` or after
-   stopping the server), `logs/` and `packages/`.
+   stopping the server), `logs/`, and `repositories/`.
 
 ## Static deployment
 
