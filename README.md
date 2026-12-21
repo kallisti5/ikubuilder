@@ -137,7 +137,9 @@ sidecars for later planning.
 ## Buildmaster server
 
 The server owns the ports tree, package store, job queue, builders and status.
-It runs until stopped; nothing is restarted from a shell loop.
+It runs until stopped; nothing is restarted from a shell loop. One instance can
+plan and schedule builds for multiple target architectures, discovered from
+registered builders or declared with repeatable `--architecture` flags.
 
 ```sh
 mkdir -p /var/buildmaster
@@ -174,7 +176,9 @@ Pass `--mcp` to optionally expose an MCP JSON-RPC endpoint at `/mcp` for agents
 to analyze dependency loops, recommend bootstrap packages, schedule builds and
 inspect buildmaster status.
 
-Enqueue work from the dashboard or the API:
+Enqueue work from the dashboard or the API. An optional `architectures` array
+limits the request to specific architectures; when omitted, all known
+architectures are planned:
 
 ```sh
 # One or more ports (their missing dependencies are added automatically)

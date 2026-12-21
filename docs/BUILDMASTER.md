@@ -2,7 +2,12 @@
 
 The buildmaster is a long-running server that owns the ports tree, package
 store, scheduler and builder registry. Builders are pull-based agents; the
-server never opens SSH connections to them.
+server never opens SSH connections to them. One buildmaster instance can
+schedule jobs for multiple target architectures: it discovers architectures
+from the `target_architecture` reported by registered builders and from any
+explicit `--architecture` flags. Jobs for an architecture queue waiting for a
+healthy matching builder even when the only registered builder for that
+architecture is currently offline or lost.
 
 ## Topology
 
@@ -53,6 +58,7 @@ Flags:
 | `--data-dir` | persistent state, packages, logs and repositories |
 | `--bind` | listen address (default `127.0.0.1:8080`) |
 | `--token` | shared secret for builders and mutating API calls |
+| `--architecture` | additional target architecture to support; repeatable, and combined with the configured default and registered builder architectures |
 | `--system-packages-directory` | root of the per-architecture base system package sets (`<root>/<architecture>/...`), used for dependency solving and synced to builders for build sandboxes |
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
@@ -102,7 +108,9 @@ therefore needs root privileges to run `chroot`, `mount` and `unmount`. Pass
 
 The agent:
 
-1. registers (or re-registers) and receives a builder ID;
+1. registers (or re-registers) and receives a builder ID; its target
+   architecture is added to the architectures the buildmaster plans and
+   queues for;
 2. heartbeats every 20 seconds, including while a build is running;
 3. claims one job at a time (one job per agent process; run more agents for more
    concurrency);
@@ -129,7 +137,13 @@ curl -s -X POST https://build.example.com/api/v1/enqueue \
   -H 'Content-Type: application/json' \
   -d '{"mode":"ports","ports":["mesa","zlib_ng"]}'
 
-# All active ports
+# Specific ports for selected architectures only
+curl -s -X POST https://build.example.com/api/v1/enqueue \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"ports","ports":["mesa"],"architectures":["x86_64","riscv64"]}'
+
+# All active ports (empty/omitted architectures means every known architecture)
 curl -s -X POST https://build.example.com/api/v1/enqueue \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
@@ -171,7 +185,14 @@ Every enqueue creates a `BuildRun`; its jobs are visible in the dashboard and
   package a port would produce already exists, the port is skipped with
   `all packages already exist (revision bump required)` unless `force` is set.
 * A port can only have one non-terminal job at a time.
+* Package availability, job readiness, dependency loss propagation, and
+  duplicate-job checks are scoped per target architecture. Architecture-
+  independent `any` packages satisfy every architecture.
+* Each architecture has its own active port set and dependency plan; enqueue
+  requests without an `architectures` list plan for every known architecture.
 * A job is claimed by a builder whose `target_architecture` matches the job.
+  If a known architecture has no healthy matching builder, its ready jobs stay
+  queued until one registers or recovers.
 * On success, the produced versioned names enter the available set and
   dependents are promoted.
 * On failure, direct and transitive dependents are marked **Lost** with the
@@ -197,15 +218,16 @@ Streamable HTTP JSON request/response flow for `initialize`, `ping`,
 Available tools:
 
 * `analyze_dependency_cycles` — find circular build-dependency paths for
-  specified ports or all active ports, including cycle edges and candidate
-  packages that could break each loop.
+  specified ports or all active ports on a selected target architecture,
+  including cycle edges and candidate packages that could break each loop.
 * `recommend_dependency_resolution` — aggregate candidate prebuilt packages
   that could be seeded into the system-packages directory to break bootstrap
-  cycles.
-* `schedule_builds` — enqueue `ports`, `everything` or `changed` builds using
-  the same planning and scheduler path as `POST /api/v1/enqueue`.
-* `get_build_status` — return job counts, builders, active jobs and recent
-  terminal jobs.
+  cycles on a selected target architecture.
+* `schedule_builds` — enqueue `ports`, `everything` or `changed` builds for
+  selected architectures using the same planning and scheduler path as
+  `POST /api/v1/enqueue`.
+* `get_build_status` — return job counts by architecture, builders, active jobs
+  and recent terminal jobs.
 
 Example MCP request:
 
@@ -233,8 +255,12 @@ curl -s -X POST http://localhost:8080/mcp \
 2. Prepare one system package set per architecture under
    `system-packages/<architecture>/` (the `generate_system_packages` tool from
    HaikuPorter is a good starting point).
-3. Start the buildmaster with a persistent `--data-dir`.
-4. Start one agent per build slot.
+3. Start the buildmaster with a persistent `--data-dir`. Pass repeatable
+   `--architecture` flags for architectures that should be planned before their
+   builders connect; otherwise builder target architectures are discovered on
+   registration.
+4. Start one agent per build slot, with builders for different target
+   architectures connected to the same buildmaster.
 5. Enqueue `changed` from a timer or CI job, or `everything` for a full run.
 6. Watch `build_status`, counts and per-job logs in the dashboard.
 7. Back up `state.db` (using `sqlite3 state.db ".backup backup.db"` or after

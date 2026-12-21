@@ -11,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::architecture::Arch;
 use crate::config::Config;
 use crate::dependency::{
-    present_records, read_hpkg_record, revisioned_name_from_hpkg, BuildGraph, BuildPlanItem,
-    DependencyAnalysis, PackageRecord, ProvidesIndex, Resolvable, ResolvableExpression,
+    architecture_from_hpkg, present_records, read_hpkg_record, revisioned_name_from_hpkg,
+    BuildGraph, BuildPlanItem, DependencyAnalysis, PackageRecord, ProvidesIndex, Resolvable,
+    ResolvableExpression,
 };
 use crate::error::{Context, Error, Result};
+use crate::package::DependencyInfo;
 use crate::platform::Platform;
 use crate::port::{Port, PortOptions};
 use crate::recipe::Recipe;
@@ -477,9 +479,12 @@ impl Repository {
         Ok(result.into_iter().collect())
     }
 
-    /// All package filenames and versioned names currently present.
+    /// All package filenames and versioned names currently present for this
+    /// repository's target architecture (including architecture-independent
+    /// `any` packages).
     pub fn available_packages(&self) -> BTreeSet<String> {
         let mut available = BTreeSet::new();
+        let target = self.platform.target_architecture.as_str();
         let mut directories = vec![self.config.packages_path.clone()];
         if let Ok(system) = self.platform.find_directory("B_SYSTEM_PACKAGES_DIRECTORY") {
             if system != self.config.packages_path {
@@ -487,7 +492,7 @@ impl Repository {
             }
         }
         for directory in directories {
-            collect_packages(&directory, &mut available);
+            collect_packages(&directory, target, &mut available);
         }
         available
     }
@@ -520,6 +525,7 @@ impl Repository {
             return cached.clone();
         }
 
+        let target_architecture = self.platform.target_architecture.as_str();
         let mut directories = vec![
             self.config.repository_path.clone(),
             self.config.packages_path.clone(),
@@ -535,7 +541,7 @@ impl Repository {
         // package) would hide the need to build a missing dependency.
         let mut hpkg_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
         for directory in &directories {
-            collect_hpkg_paths(directory, &mut hpkg_paths);
+            collect_hpkg_paths(directory, target_architecture, &mut hpkg_paths);
         }
 
         let mut by_name: BTreeMap<String, PackageRecord> = BTreeMap::new();
@@ -546,7 +552,9 @@ impl Repository {
                 directory.display()
             ));
             for record in present_records(directory) {
-                if !hpkg_paths.contains_key(&record.revisioned_name()) {
+                if !architecture_matches(&record.architecture, target_architecture)
+                    || !hpkg_paths.contains_key(&record.revisioned_name())
+                {
                     stale_sidecars += 1;
                     continue;
                 }
@@ -573,12 +581,20 @@ impl Repository {
                 if path.extension().and_then(|e| e.to_str()) != Some("hpkg") {
                     continue;
                 }
+                let filename = entry.file_name().to_string_lossy().to_string();
+                if let Some(architecture) = architecture_from_hpkg(&filename) {
+                    if !architecture_matches(&architecture, target_architecture) {
+                        continue;
+                    }
+                }
                 inspected += 1;
                 if inspected % 100 == 0 {
                     progress(&format!("  inspected {} installed package(s)", inspected));
                 }
                 if let Some(record) = read_hpkg_record(&path) {
-                    by_name.entry(record.revisioned_name()).or_insert(record);
+                    if architecture_matches(&record.architecture, target_architecture) {
+                        by_name.entry(record.revisioned_name()).or_insert(record);
+                    }
                 }
             }
         }
@@ -619,14 +635,15 @@ impl Repository {
             .platform
             .find_directory("B_SYSTEM_PACKAGES_DIRECTORY")
             .ok();
+        let target_architecture = self.platform.target_architecture.as_str();
         let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
         // Prefer the installed system copy when the same version is also
         // present in the package work directory.
-        collect_hpkg_paths(&self.config.packages_path, &mut paths);
+        collect_hpkg_paths(&self.config.packages_path, target_architecture, &mut paths);
         let mut system_base = BTreeSet::new();
         if let Some(system_directory) = &system_directory {
             let mut system_paths = BTreeMap::new();
-            collect_hpkg_paths(system_directory, &mut system_paths);
+            collect_hpkg_paths(system_directory, target_architecture, &mut system_paths);
             system_base.extend(system_paths.values().cloned());
             paths.extend(system_paths);
         }
@@ -928,7 +945,15 @@ fn split_recipe_filename(path: &Path) -> Option<(String, String)> {
     Some((name.to_string(), version.to_string()))
 }
 
-fn collect_hpkg_paths(directory: &Path, paths: &mut BTreeMap<String, PathBuf>) {
+fn architecture_matches(architecture: &str, target: &str) -> bool {
+    architecture.eq_ignore_ascii_case(target) || architecture.eq_ignore_ascii_case(Arch::ANY)
+}
+
+fn collect_hpkg_paths(
+    directory: &Path,
+    target_architecture: &str,
+    paths: &mut BTreeMap<String, PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -937,25 +962,41 @@ fn collect_hpkg_paths(directory: &Path, paths: &mut BTreeMap<String, PathBuf>) {
         if !name.ends_with(".hpkg") {
             continue;
         }
+        if let Some(architecture) = architecture_from_hpkg(&name) {
+            if !architecture_matches(&architecture, target_architecture) {
+                continue;
+            }
+        }
         if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
             paths.insert(revisioned, entry.path());
         }
     }
 }
 
-fn collect_packages(directory: &Path, available: &mut BTreeSet<String>) {
+fn collect_packages(directory: &Path, target_architecture: &str, available: &mut BTreeSet<String>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.ends_with(".hpkg") {
+            if let Some(architecture) = architecture_from_hpkg(&name) {
+                if !architecture_matches(&architecture, target_architecture) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
             available.insert(name.clone());
             if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
                 available.insert(revisioned);
             }
-        } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
-            available.insert(revisioned.to_string());
+        } else if name.ends_with(".DependencyInfo") {
+            if let Ok(info) = DependencyInfo::read(&entry.path()) {
+                if architecture_matches(&info.architecture, target_architecture) {
+                    available.insert(info.revisioned_name());
+                }
+            }
         }
     }
 }
@@ -998,6 +1039,7 @@ mod tests {
     use super::*;
     use crate::architecture::Arch;
     use crate::platform::PlatformKind;
+    use std::fs;
 
     fn test_repository(
         entries: Vec<PortEntry>,
@@ -1056,6 +1098,26 @@ mod tests {
             recipe_path: base_dir.join(format!("{}-{}.recipe", name, version)),
             base_dir,
         }
+    }
+
+    #[test]
+    fn available_packages_are_filtered_by_target_architecture() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("x86_only-1.0-1-x86_64.hpkg"), b"hpkg")
+            .expect("write x86 package");
+        fs::write(dir.path().join("riscv_only-1.0-1-riscv64.hpkg"), b"hpkg")
+            .expect("write riscv package");
+        fs::write(dir.path().join("portable-1.0-1-any.hpkg"), b"hpkg").expect("write any package");
+        let mut repository = test_repository(vec![], BTreeMap::new(), BTreeMap::new());
+        repository.config.packages_path = dir.path().to_path_buf();
+
+        let available = repository.available_packages();
+        assert!(available.contains("x86_only-1.0-1"));
+        assert!(available.contains("x86_only-1.0-1-x86_64.hpkg"));
+        assert!(available.contains("portable-1.0-1"));
+        assert!(available.contains("portable-1.0-1-any.hpkg"));
+        assert!(!available.contains("riscv_only-1.0-1"));
+        assert!(!available.contains("riscv_only-1.0-1-riscv64.hpkg"));
     }
 
     #[test]

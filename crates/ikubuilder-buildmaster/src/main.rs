@@ -4,17 +4,17 @@
 //! buildmaster owns persistent state, exposes an HTTP API and dashboard, and
 //! hands work to pull-based builders.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use ikubuilder_core::config::Config;
 use ikubuilder_core::platform::Platform;
-use ikubuilder_core::port::PortOptions;
-use ikubuilder_core::repository::Repository;
-use ikubuilder_core::util;
 use ikubuilder_protocol::{EnqueueMode, EnqueueRequest};
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 
 mod api;
 mod artifact;
@@ -43,6 +43,10 @@ struct Args {
     /// Optional shared token required by builders and enqueue requests.
     #[arg(long, env = "IKUBUILDER_TOKEN")]
     token: Option<String>,
+
+    /// Additional target architectures to support (repeatable).
+    #[arg(long = "architecture", value_name = "ARCH")]
+    architectures: Vec<String>,
 
     /// File containing the shared token.
     #[arg(long)]
@@ -111,49 +115,73 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("resolving system packages directory {}", path.display()))
         })
         .transpose()?;
-    let store = std::sync::Arc::new(Store::open(&data_dir)?);
-    tracing::debug!("using state database {}", store.database_path().display());
 
     let mut config = Config::load(args.config.as_deref())?;
+    let initial_platform = Platform::detect(&config, true)?;
+    let default_architecture = initial_platform
+        .target_architecture
+        .as_str()
+        .to_ascii_lowercase();
+    let configured_architectures =
+        normalize_architectures(&default_architecture, &args.architectures)?;
+
+    let store = std::sync::Arc::new(Store::open_with_architecture(
+        &data_dir,
+        Some(&default_architecture),
+    )?);
+    tracing::debug!("using state database {}", store.database_path().display());
+
     // The buildmaster owns its own package and repository directories.
     config.output_directory = data_dir;
     config.packages_path = store.packages_dir.clone();
     config.repository_path = store.repository_dir.clone();
 
-    let platform = Platform::detect(&config, true)?;
-    let system_packages_directory = system_packages_root
-        .as_ref()
-        .map(|root| root.join(platform.target_architecture.as_str()));
-    let platform = platform.with_system_packages_directory(system_packages_directory);
-    let repository = std::sync::Arc::new(Repository::scan(
-        config,
-        platform,
-        PortOptions {
-            jobs: 1,
-            quiet: true,
-        },
-    )?);
+    let base_platform = Platform::detect(&config, true)?;
 
     let mut state = store.load()?;
-    let (origin, head) = scheduler::git_tree_info(&repository.config.tree_path);
+    let (origin, head) = scheduler::git_tree_info(&config.tree_path);
     state.ports_tree_origin = origin;
     state.ports_tree_head = head;
-    state.available.extend(store.scan_available());
     store.save(&state)?;
-
-    if args.everything_on_start {
-        enqueue_everything(&repository, &store, &mut state)?;
-    }
 
     let app_state = AppState {
         store: store.clone(),
-        state: std::sync::Arc::new(tokio::sync::RwLock::new(state)),
-        repository: std::sync::Arc::new(tokio::sync::RwLock::new(repository.clone())),
+        state: Arc::new(RwLock::new(state)),
+        repositories: Arc::new(RwLock::new(BTreeMap::new())),
+        base_config: config.clone(),
+        base_platform,
+        configured_architectures: configured_architectures.clone(),
+        default_architecture: default_architecture.clone(),
         system_packages_root,
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_attempts: args.max_attempts,
     };
+    for architecture in &configured_architectures {
+        app_state
+            .ensure_repository(architecture)
+            .await
+            .map_err(|failure| anyhow::anyhow!(failure.message))?;
+    }
+
+    if args.everything_on_start {
+        let request = EnqueueRequest {
+            mode: EnqueueMode::Everything,
+            ports: Vec::new(),
+            architectures: Vec::new(),
+            revision: None,
+            force: false,
+        };
+        let response = api::enqueue_request(&app_state, request)
+            .await
+            .map_err(|failure| anyhow::anyhow!(failure.message))?;
+        tracing::info!(
+            "enqueued {} jobs ({} skipped)",
+            response.jobs,
+            response.skipped.len()
+        );
+    }
+
     let _ticker =
         api::spawn_lease_ticker(app_state.clone(), args.heartbeat_timeout, args.max_attempts);
     let _tree_ticker = api::spawn_tree_sync_ticker(app_state.clone(), args.sync_interval);
@@ -163,11 +191,16 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     tracing::info!(
-        "buildmaster listening on http://{} (tree {}, sync every {}s, MCP {})",
+        "buildmaster listening on http://{} (tree {}, architectures {}, sync every {}s, MCP {})",
         args.bind,
-        repository.config.tree_path.display(),
+        config.tree_path.display(),
+        configured_architectures.join(","),
         args.sync_interval,
-        if args.mcp { "enabled at /mcp" } else { "disabled" }
+        if args.mcp {
+            "enabled at /mcp"
+        } else {
+            "disabled"
+        }
     );
 
     axum::serve(listener, app)
@@ -181,40 +214,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn enqueue_everything(
-    repository: &Repository,
-    store: &Store,
-    state: &mut state::State,
-) -> Result<()> {
-    let targets: Vec<String> = repository
-        .active_ports()
-        .context("loading active ports")?
-        .into_iter()
-        .map(|port| port.name)
-        .collect();
-    if targets.is_empty() {
-        tracing::warn!("no active ports found; nothing to enqueue");
-        return Ok(());
+fn normalize_architectures(default: &str, additional: &[String]) -> Result<Vec<String>> {
+    let mut architectures = BTreeSet::new();
+    for value in std::iter::once(default.to_string()).chain(additional.iter().cloned()) {
+        let architecture = value.trim().to_ascii_lowercase();
+        if architecture.is_empty() {
+            continue;
+        }
+        if architecture.contains('/')
+            || architecture.contains('\\')
+            || architecture == "."
+            || architecture == ".."
+        {
+            anyhow::bail!("invalid architecture '{}'", value);
+        }
+        architectures.insert(architecture);
     }
-    tracing::info!("planning {} ports", targets.len());
-    let plan = repository
-        .build_plan(&targets)
-        .context("computing build plan")?;
-    let request = EnqueueRequest {
-        mode: EnqueueMode::Everything,
-        ports: Vec::new(),
-        revision: None,
-        force: false,
-    };
-    let response =
-        scheduler::apply_plan(state, store, plan, &request, repository, util::now_secs())
-            .context("enqueuing build plan")?;
-    tracing::info!(
-        "enqueued {} jobs ({} skipped)",
-        response.jobs,
-        response.skipped.len()
-    );
-    Ok(())
+    Ok(architectures.into_iter().collect())
 }
 
 async fn shutdown_signal() {

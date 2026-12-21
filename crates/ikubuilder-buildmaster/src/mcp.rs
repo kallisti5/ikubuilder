@@ -23,11 +23,7 @@ const DEFAULT_MAX_CYCLES: usize = 100;
 const MAX_UNRESOLVED_REPORTED: usize = 200;
 
 /// Handle one MCP JSON-RPC message or batch.
-pub async fn handle_mcp(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn handle_mcp(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(failure) = api::authorize(&app, &headers, None) {
         return json_http_response(
             StatusCode::UNAUTHORIZED,
@@ -164,6 +160,10 @@ fn tool_definitions() -> Vec<Value> {
                         "items": {"type": "string"},
                         "description": "Port names or port IDs (for example 'cmake' or 'cmake-4.5.0'). Empty or omitted analyzes all active ports."
                     },
+                    "architecture": {
+                        "type": "string",
+                        "description": "Target architecture to analyze (defaults to the buildmaster's default architecture)."
+                    },
                     "max_cycles": {
                         "type": "integer",
                         "minimum": 1,
@@ -183,6 +183,10 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Port names or port IDs to analyze. Empty or omitted analyzes all active ports."
+                    },
+                    "architecture": {
+                        "type": "string",
+                        "description": "Target architecture to analyze (defaults to the buildmaster's default architecture)."
                     },
                     "max_cycles": {
                         "type": "integer",
@@ -208,6 +212,11 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Ports to build when mode is 'ports'."
+                    },
+                    "architectures": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Target architectures to plan for. Empty or omitted plans for all known architectures."
                     },
                     "force": {
                         "type": "boolean",
@@ -248,9 +257,7 @@ async fn call_tool(app: &AppState, params: &Value) -> Result<Value, (i64, String
 
     let result = match name {
         "analyze_dependency_cycles" => analyze_dependency_cycles(app, &arguments).await,
-        "recommend_dependency_resolution" => {
-            recommend_dependency_resolution(app, &arguments).await
-        }
+        "recommend_dependency_resolution" => recommend_dependency_resolution(app, &arguments).await,
         "schedule_builds" => schedule_builds(app, &arguments).await,
         "get_build_status" => get_build_status(app).await,
         other => return Err((-32602, format!("unknown tool: {other}"))),
@@ -302,8 +309,47 @@ fn optional_max_cycles(arguments: &Value) -> Result<usize, String> {
     }
 }
 
-async fn run_analysis(app: &AppState, ports: Vec<String>) -> Result<DependencyAnalysis, String> {
-    let repository = app.repository.read().await.clone();
+fn optional_architectures(arguments: &Value) -> Result<Vec<String>, String> {
+    match arguments.get("architectures") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(ToString::to_string)
+                    .ok_or_else(|| "architectures must contain only strings".to_string())
+            })
+            .collect(),
+        Some(_) => Err("architectures must be an array of strings".to_string()),
+    }
+}
+
+async fn resolve_architecture(app: &AppState, arguments: &Value) -> Result<String, String> {
+    let architecture = match arguments.get("architecture") {
+        None | Some(Value::Null) => app.default_architecture.clone(),
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_ascii_lowercase(),
+        Some(_) => return Err("architecture must be a non-empty string".to_string()),
+    };
+    let known = app.known_architectures().await;
+    if !known.contains(&architecture) {
+        return Err(format!(
+            "unknown architecture '{}'; known architectures: {}",
+            architecture,
+            known.join(", ")
+        ));
+    }
+    Ok(architecture)
+}
+
+async fn run_analysis(
+    app: &AppState,
+    ports: Vec<String>,
+    architecture: String,
+) -> Result<DependencyAnalysis, String> {
+    let repository = app
+        .repository_for(&architecture)
+        .await
+        .map_err(|failure| failure.message)?;
     let targets = ports;
     tokio::task::spawn_blocking(move || repository.analyze_dependencies(&targets))
         .await
@@ -311,18 +357,16 @@ async fn run_analysis(app: &AppState, ports: Vec<String>) -> Result<DependencyAn
         .map_err(|error| error.to_string())
 }
 
-async fn analyze_dependency_cycles(
-    app: &AppState,
-    arguments: &Value,
-) -> Result<Value, String> {
+async fn analyze_dependency_cycles(app: &AppState, arguments: &Value) -> Result<Value, String> {
     let requested_ports = optional_ports(arguments)?;
     let max_cycles = optional_max_cycles(arguments)?;
+    let architecture = resolve_architecture(app, arguments).await?;
     let scope = if requested_ports.is_empty() {
         "all_active_ports"
     } else {
         "specified_ports"
     };
-    let analysis = run_analysis(app, requested_ports.clone()).await?;
+    let analysis = run_analysis(app, requested_ports.clone(), architecture.clone()).await?;
     let total_cycles = analysis.cycles.len();
     let cycles: Vec<_> = analysis.cycles.iter().take(max_cycles).cloned().collect();
     let unresolved_total = analysis.unresolved.len();
@@ -333,6 +377,7 @@ async fn analyze_dependency_cycles(
         .collect();
 
     Ok(json!({
+        "architecture": architecture,
         "scope": scope,
         "targets": if requested_ports.is_empty() { Value::Null } else { json!(requested_ports) },
         "total_cycles": total_cycles,
@@ -359,7 +404,8 @@ async fn recommend_dependency_resolution(
 ) -> Result<Value, String> {
     let requested_ports = optional_ports(arguments)?;
     let max_cycles = optional_max_cycles(arguments)?;
-    let analysis = run_analysis(app, requested_ports.clone()).await?;
+    let architecture = resolve_architecture(app, arguments).await?;
+    let analysis = run_analysis(app, requested_ports.clone(), architecture.clone()).await?;
     let total_cycles = analysis.cycles.len();
     let mut aggregates: BTreeMap<String, RecommendationAggregate> = BTreeMap::new();
     let mut recommendations = Vec::new();
@@ -367,7 +413,9 @@ async fn recommend_dependency_resolution(
     for (index, cycle) in analysis.cycles.iter().take(max_cycles).enumerate() {
         for candidate in &cycle.candidates {
             let aggregate = aggregates.entry(candidate.package.clone()).or_default();
-            aggregate.revisioned_names.insert(candidate.revisioned_name.clone());
+            aggregate
+                .revisioned_names
+                .insert(candidate.revisioned_name.clone());
             if let Some(hpkg) = &candidate.hpkg_name {
                 aggregate.hpkg_names.insert(hpkg.clone());
             }
@@ -398,6 +446,7 @@ async fn recommend_dependency_resolution(
         .collect();
 
     Ok(json!({
+        "architecture": architecture,
         "scope": if requested_ports.is_empty() { "all_active_ports" } else { "specified_ports" },
         "targets": if requested_ports.is_empty() { Value::Null } else { json!(requested_ports) },
         "total_cycles": total_cycles,
@@ -412,7 +461,9 @@ async fn schedule_builds(app: &AppState, arguments: &Value) -> Result<Value, Str
     let mode_text = arguments
         .get("mode")
         .and_then(Value::as_str)
-        .ok_or_else(|| "mode is required and must be 'ports', 'everything' or 'changed'".to_string())?;
+        .ok_or_else(|| {
+            "mode is required and must be 'ports', 'everything' or 'changed'".to_string()
+        })?;
     let mode = match mode_text {
         "ports" => EnqueueMode::Ports,
         "everything" => EnqueueMode::Everything,
@@ -428,6 +479,7 @@ async fn schedule_builds(app: &AppState, arguments: &Value) -> Result<Value, Str
     if mode == EnqueueMode::Ports && ports.is_empty() {
         return Err("mode 'ports' requires a non-empty ports array".to_string());
     }
+    let architectures = optional_architectures(arguments)?;
     let force = match arguments.get("force") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(force)) => *force,
@@ -442,6 +494,7 @@ async fn schedule_builds(app: &AppState, arguments: &Value) -> Result<Value, Str
     let request = EnqueueRequest {
         mode,
         ports,
+        architectures,
         revision,
         force,
     };
@@ -452,13 +505,14 @@ async fn schedule_builds(app: &AppState, arguments: &Value) -> Result<Value, Str
 }
 
 async fn get_build_status(app: &AppState) -> Result<Value, String> {
-    let repository = app.repository.read().await.clone();
+    let architectures = app.known_architectures().await;
     let status = {
         let state = app.state.read().await;
         state.status(
             &app.version,
-            repository.platform.architecture.as_str(),
-            repository.platform.target_architecture.as_str(),
+            app.base_platform.architecture.as_str(),
+            &app.default_architecture,
+            &architectures,
             util::now_secs(),
         )
     };
@@ -474,8 +528,6 @@ mod tests {
     use ikubuilder_core::architecture::Arch;
     use ikubuilder_core::config::Config;
     use ikubuilder_core::platform::{Platform, PlatformKind};
-    use ikubuilder_core::port::PortOptions;
-    use ikubuilder_core::repository::Repository;
     use ikubuilder_protocol::EnqueueMode;
     use tokio::sync::RwLock;
 
@@ -510,17 +562,27 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         fs::write(port_dir.join(format!("{name}-1.0.recipe")), recipe).expect("write recipe");
     }
 
-    fn test_app() -> (AppState, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ikubuilder-mcp-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+    async fn test_app() -> (AppState, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("ikubuilder-mcp-test-{}", uuid::Uuid::new_v4()));
         let data_dir = dir.join("data");
         let tree = dir.join("tree");
         fs::create_dir_all(&data_dir).expect("create data dir");
         fs::create_dir_all(&tree).expect("create tree dir");
-        write_recipe(&tree, "dev-libs", "a", "\ta = 1.0\n\tcmd:afoo = 1.0", "cmd:bfoo");
-        write_recipe(&tree, "dev-libs", "b", "\tb = 1.0\n\tcmd:bfoo = 1.0", "cmd:afoo");
+        write_recipe(
+            &tree,
+            "dev-libs",
+            "a",
+            "\ta = 1.0\n\tcmd:afoo = 1.0",
+            "cmd:bfoo",
+        );
+        write_recipe(
+            &tree,
+            "dev-libs",
+            "b",
+            "\tb = 1.0\n\tcmd:bfoo = 1.0",
+            "cmd:afoo",
+        );
         write_recipe(&tree, "dev-libs", "hello", "\thello = 1.0", "");
 
         let store = Arc::new(Store::open(&data_dir).expect("open store"));
@@ -544,24 +606,22 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
             secondary_target_architectures: Vec::new(),
             system_packages_directory: None,
         };
-        let repository = Repository::scan(
-            config,
-            platform,
-            PortOptions {
-                jobs: 1,
-                quiet: true,
-            },
-        )
-        .expect("scan repository");
         let app = AppState {
             store,
             state: Arc::new(RwLock::new(ServerState::default())),
-            repository: Arc::new(RwLock::new(Arc::new(repository))),
+            repositories: Arc::new(RwLock::new(BTreeMap::new())),
+            base_config: config,
+            base_platform: platform,
+            configured_architectures: vec!["x86_64".to_string()],
+            default_architecture: "x86_64".to_string(),
             system_packages_root: None,
             token: None,
             version: "test".to_string(),
             max_attempts: 3,
         };
+        app.ensure_repository("x86_64")
+            .await
+            .expect("scan repository");
         (app, dir)
     }
 
@@ -585,7 +645,7 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
 
     #[tokio::test]
     async fn mcp_lists_tools_and_analyzes_cycles() {
-        let (app, dir) = test_app();
+        let (app, dir) = test_app().await;
         let initialize = handle_message(
             &app,
             json!({
@@ -623,9 +683,10 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         let analysis = call_tool(
             &app,
             "analyze_dependency_cycles",
-            json!({"ports": ["a-1.0"]}),
+            json!({"ports": ["a-1.0"], "architecture": "x86_64"}),
         )
         .await;
+        assert_eq!(analysis["structuredContent"]["architecture"], "x86_64");
         assert_eq!(analysis["structuredContent"]["total_cycles"], 1);
         assert_eq!(
             analysis["structuredContent"]["cycles"][0]["ports"],
@@ -645,16 +706,28 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
 
         let status = call_tool(&app, "get_build_status", json!({})).await;
         assert_eq!(status["structuredContent"]["build_status"], "idle");
+        assert_eq!(
+            status["structuredContent"]["architectures"],
+            json!(["x86_64"])
+        );
 
         let scheduled = call_tool(
             &app,
             "schedule_builds",
-            json!({"mode": "ports", "ports": ["hello"]}),
+            json!({"mode": "ports", "ports": ["hello"], "architectures": ["x86_64"]}),
         )
         .await;
         assert_eq!(scheduled["structuredContent"]["jobs"], 1);
         assert_eq!(
-            app.state.read().await.jobs.values().next().unwrap().spec.port_id,
+            app.state
+                .read()
+                .await
+                .jobs
+                .values()
+                .next()
+                .unwrap()
+                .spec
+                .port_id,
             "hello-1.0"
         );
 

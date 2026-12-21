@@ -5,6 +5,8 @@
 //! This replaces the original model where the master SSHed into builders and
 //! where a shell loop restarted the whole process for every buildrun.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -264,6 +266,9 @@ pub struct EnqueueRequest {
     pub mode: EnqueueMode,
     #[serde(default)]
     pub ports: Vec<String>,
+    /// Target architectures to plan for. Empty means all known architectures.
+    #[serde(default)]
+    pub architectures: Vec<String>,
     /// Git revision the request was made for, if any.
     #[serde(default)]
     pub revision: Option<String>,
@@ -296,6 +301,8 @@ pub struct EnqueueResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkippedPort {
     pub port: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     pub reason: String,
 }
 
@@ -322,10 +329,15 @@ pub struct ServerStatus {
     pub now: u64,
     pub architecture: String,
     pub target_architecture: String,
+    /// All target architectures known to this server, sorted.
+    #[serde(default)]
+    pub architectures: Vec<String>,
     pub ports_tree_head: String,
     pub ports_tree_origin: String,
     pub build_status: String,
     pub counts: JobCounts,
+    #[serde(default)]
+    pub counts_by_architecture: BTreeMap<String, JobCounts>,
     pub builders: Vec<BuilderInfo>,
     pub jobs: Vec<BuildJob>,
 }

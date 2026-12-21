@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ikubuilder_core::dependency::revisioned_name_from_hpkg;
+use ikubuilder_core::architecture::Arch;
+use ikubuilder_core::dependency::{architecture_from_hpkg, revisioned_name_from_hpkg};
+use ikubuilder_core::package::DependencyInfo;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
     ArtifactSpec, BuildJob, BuildRun, BuilderInfo, JobCounts, JobSpec, JobState, PackageRef,
@@ -24,8 +26,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DATABASE_FILE: &str = "state.db";
+
+fn architecture_key(architecture: &str) -> String {
+    architecture.to_ascii_lowercase()
+}
 
 /// The full persisted server state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,8 +44,10 @@ pub struct State {
     pub builders: BTreeMap<Uuid, BuilderInfo>,
     pub jobs: BTreeMap<Uuid, BuildJob>,
     pub runs: BTreeMap<Uuid, BuildRun>,
-    /// Versioned package names that are available to satisfy dependencies.
-    pub available: BTreeSet<String>,
+    /// Revisioned package names available to satisfy dependencies, grouped by
+    /// package architecture. Architecture-independent packages live under
+    /// `any`.
+    pub available: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl std::default::Default for State {
@@ -53,28 +61,53 @@ impl std::default::Default for State {
             builders: BTreeMap::new(),
             jobs: BTreeMap::new(),
             runs: BTreeMap::new(),
-            available: BTreeSet::new(),
+            available: BTreeMap::new(),
         }
     }
 }
 
 impl State {
+    pub fn is_available(&self, architecture: &str, package: &str) -> bool {
+        let architecture = architecture_key(architecture);
+        self.available
+            .get(&architecture)
+            .is_some_and(|names| names.contains(package))
+            || self
+                .available
+                .get(Arch::ANY)
+                .is_some_and(|names| names.contains(package))
+    }
+
+    pub fn mark_available(&mut self, architecture: &str, package: impl Into<String>) {
+        if architecture.is_empty() {
+            return;
+        }
+        self.available
+            .entry(architecture_key(architecture))
+            .or_default()
+            .insert(package.into());
+    }
+
     pub fn counts(&self) -> JobCounts {
         let mut counts = JobCounts::default();
         for job in self.jobs.values() {
-            counts.total += 1;
-            match job.state {
-                JobState::Blocked => counts.blocked += 1,
-                JobState::Ready => counts.ready += 1,
-                JobState::Assigned => counts.assigned += 1,
-                JobState::Running => counts.running += 1,
-                JobState::Succeeded => counts.succeeded += 1,
-                JobState::Failed => counts.failed += 1,
-                JobState::Lost => counts.lost += 1,
-                JobState::Skipped => counts.skipped += 1,
-            }
+            add_job_count(&mut counts, job.state);
         }
         counts
+    }
+
+    pub fn counts_by_architecture(&self, architectures: &[String]) -> BTreeMap<String, JobCounts> {
+        let mut counts_by_architecture: BTreeMap<String, JobCounts> = architectures
+            .iter()
+            .map(|architecture| (architecture_key(architecture), JobCounts::default()))
+            .collect();
+        for job in self.jobs.values() {
+            let counts = counts_by_architecture
+                .entry(architecture_key(&job.spec.target_architecture))
+                .or_default();
+            add_job_count(counts, job.state);
+        }
+        counts_by_architecture
     }
 
     pub fn status(
@@ -82,6 +115,7 @@ impl State {
         version: &str,
         architecture: &str,
         target: &str,
+        architectures: &[String],
         now: u64,
     ) -> ServerStatus {
         let mut jobs: Vec<BuildJob> = self
@@ -112,13 +146,32 @@ impl State {
             now,
             architecture: architecture.to_string(),
             target_architecture: target.to_string(),
+            architectures: architectures
+                .iter()
+                .map(|architecture| architecture_key(architecture))
+                .collect(),
             ports_tree_head: self.ports_tree_head.clone(),
             ports_tree_origin: self.ports_tree_origin.clone(),
             build_status: self.build_status.clone(),
             counts: self.counts(),
+            counts_by_architecture: self.counts_by_architecture(architectures),
             builders,
             jobs,
         }
+    }
+}
+
+fn add_job_count(counts: &mut JobCounts, state: JobState) {
+    counts.total += 1;
+    match state {
+        JobState::Blocked => counts.blocked += 1,
+        JobState::Ready => counts.ready += 1,
+        JobState::Assigned => counts.assigned += 1,
+        JobState::Running => counts.running += 1,
+        JobState::Succeeded => counts.succeeded += 1,
+        JobState::Failed => counts.failed += 1,
+        JobState::Lost => counts.lost += 1,
+        JobState::Skipped => counts.skipped += 1,
     }
 }
 
@@ -154,7 +207,15 @@ fn lock_error() -> ikubuilder_core::Error {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn open(data_dir: impl AsRef<Path>) -> ikubuilder_core::Result<Self> {
+        Self::open_with_architecture(data_dir, None)
+    }
+
+    pub fn open_with_architecture(
+        data_dir: impl AsRef<Path>,
+        legacy_architecture: Option<&str>,
+    ) -> ikubuilder_core::Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let packages_dir = data_dir.join("packages");
         let logs_dir = data_dir.join("logs");
@@ -181,7 +242,7 @@ impl Store {
             .db()?;
         conn.pragma_update(None, "synchronous", "FULL").db()?;
         conn.pragma_update(None, "foreign_keys", "ON").db()?;
-        initialize_schema(&conn)?;
+        initialize_schema(&conn, legacy_architecture)?;
 
         Ok(Store {
             db_path,
@@ -206,7 +267,13 @@ impl Store {
         let persisted = load_state_from_conn(&inner.conn)?;
         let mut state = persisted.clone();
         // Merge packages that appeared on disk while the server was down.
-        state.available.extend(self.scan_available());
+        for (architecture, names) in self.scan_available() {
+            state
+                .available
+                .entry(architecture)
+                .or_default()
+                .extend(names);
+        }
         inner.last_saved = Some(persisted);
         Ok(state)
     }
@@ -231,20 +298,32 @@ impl Store {
         }
     }
 
-    /// Scan the packages directory for versioned package names.
-    pub fn scan_available(&self) -> BTreeSet<String> {
-        let mut available = BTreeSet::new();
+    /// Scan the packages directory for revisioned package names grouped by
+    /// package architecture.
+    pub fn scan_available(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut available: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let Ok(entries) = fs::read_dir(&self.packages_dir) else {
             return available;
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".hpkg") {
+                let Some(architecture) = architecture_from_hpkg(&name) else {
+                    continue;
+                };
                 if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
-                    available.insert(revisioned);
+                    available
+                        .entry(architecture)
+                        .or_default()
+                        .insert(revisioned);
                 }
-            } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
-                available.insert(revisioned.to_string());
+            } else if name.ends_with(".DependencyInfo") {
+                if let Ok(info) = DependencyInfo::read(&entry.path()) {
+                    available
+                        .entry(architecture_key(&info.architecture))
+                        .or_default()
+                        .insert(info.revisioned_name());
+                }
             }
         }
         available
@@ -368,7 +447,10 @@ impl Store {
     }
 }
 
-fn initialize_schema(conn: &Connection) -> ikubuilder_core::Result<()> {
+fn initialize_schema(
+    conn: &Connection,
+    legacy_architecture: Option<&str>,
+) -> ikubuilder_core::Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .db()?;
@@ -499,7 +581,9 @@ fn initialize_schema(conn: &Connection) -> ikubuilder_core::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_run_jobs_job_id ON run_jobs(job_id);
 
         CREATE TABLE IF NOT EXISTS available (
-            name TEXT PRIMARY KEY NOT NULL
+            architecture TEXT NOT NULL,
+            name TEXT NOT NULL,
+            PRIMARY KEY (architecture, name)
         ) WITHOUT ROWID;
         ",
     )
@@ -508,6 +592,38 @@ fn initialize_schema(conn: &Connection) -> ikubuilder_core::Result<()> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| ikubuilder_core::Error::msg(format!("state database error: {e}")))?;
+    if version == 1 {
+        let legacy = architecture_key(legacy_architecture.unwrap_or(""));
+        let names: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM available").db()?;
+            let rows = stmt.query_map([], |row| row.get(0)).db()?;
+            rows.collect::<rusqlite::Result<Vec<String>>>().db()?
+        };
+        tx.execute_batch(
+            "
+            CREATE TABLE available_v2 (
+                architecture TEXT NOT NULL,
+                name TEXT NOT NULL,
+                PRIMARY KEY (architecture, name)
+            ) WITHOUT ROWID;
+            ",
+        )
+        .db()?;
+        for name in names {
+            tx.execute(
+                "INSERT OR IGNORE INTO available_v2 (architecture, name) VALUES (?1, ?2)",
+                params![legacy, name],
+            )
+            .db()?;
+        }
+        tx.execute_batch(
+            "
+            DROP TABLE available;
+            ALTER TABLE available_v2 RENAME TO available;
+            ",
+        )
+        .db()?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .db()?;
     tx.commit().db()?;
@@ -789,12 +905,18 @@ fn load_runs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildR
     Ok(runs)
 }
 
-fn load_available(conn: &Connection) -> ikubuilder_core::Result<BTreeSet<String>> {
-    let mut available = BTreeSet::new();
-    let mut stmt = conn.prepare("SELECT name FROM available").db()?;
+fn load_available(
+    conn: &Connection,
+) -> ikubuilder_core::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut available: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT architecture, name FROM available")
+        .db()?;
     let mut rows = stmt.query([]).db()?;
     while let Some(row) = rows.next().db()? {
-        available.insert(row.get(0).db()?);
+        let architecture: String = row.get(0).db()?;
+        let name: String = row.get(1).db()?;
+        available.entry(architecture).or_default().insert(name);
     }
     Ok(available)
 }
@@ -807,8 +929,8 @@ struct Delta {
     jobs_remove: Vec<Uuid>,
     runs_upsert: Vec<BuildRun>,
     runs_remove: Vec<Uuid>,
-    available_added: Vec<String>,
-    available_removed: Vec<String>,
+    available_added: Vec<(String, String)>,
+    available_removed: Vec<(String, String)>,
 }
 
 fn compute_delta(old: &State, new: &State) -> Delta {
@@ -843,14 +965,24 @@ fn compute_delta(old: &State, new: &State) -> Delta {
             delta.runs_remove.push(*id);
         }
     }
-    for name in &new.available {
-        if !old.available.contains(name) {
-            delta.available_added.push(name.clone());
+    for (architecture, names) in &new.available {
+        let old_names = old.available.get(architecture);
+        for name in names {
+            if old_names.is_none_or(|old_names| !old_names.contains(name)) {
+                delta
+                    .available_added
+                    .push((architecture.clone(), name.clone()));
+            }
         }
     }
-    for name in &old.available {
-        if !new.available.contains(name) {
-            delta.available_removed.push(name.clone());
+    for (architecture, names) in &old.available {
+        let new_names = new.available.get(architecture);
+        for name in names {
+            if new_names.is_none_or(|new_names| !new_names.contains(name)) {
+                delta
+                    .available_removed
+                    .push((architecture.clone(), name.clone()));
+            }
         }
     }
     delta
@@ -881,9 +1013,20 @@ fn apply_delta(old: &mut State, delta: Delta, new: &State) {
     for id in delta.runs_remove {
         old.runs.remove(&id);
     }
-    old.available.extend(delta.available_added);
-    for name in delta.available_removed {
-        old.available.remove(&name);
+    for (architecture, name) in delta.available_added {
+        old.available.entry(architecture).or_default().insert(name);
+    }
+    for (architecture, name) in delta.available_removed {
+        if let Some(names) = old.available.get_mut(&architecture) {
+            names.remove(&name);
+        }
+        if old
+            .available
+            .get(&architecture)
+            .is_some_and(|names| names.is_empty())
+        {
+            old.available.remove(&architecture);
+        }
     }
 }
 
@@ -938,18 +1081,18 @@ fn write_delta(conn: &mut Connection, delta: &Delta, state: &State) -> ikubuilde
 
     {
         let mut insert = tx
-            .prepare_cached("INSERT OR IGNORE INTO available (name) VALUES (?1)")
+            .prepare_cached("INSERT OR IGNORE INTO available (architecture, name) VALUES (?1, ?2)")
             .db()?;
-        for name in &delta.available_added {
-            insert.execute(params![name]).db()?;
+        for (architecture, name) in &delta.available_added {
+            insert.execute(params![architecture, name]).db()?;
         }
     }
     {
         let mut delete = tx
-            .prepare_cached("DELETE FROM available WHERE name = ?1")
+            .prepare_cached("DELETE FROM available WHERE architecture = ?1 AND name = ?2")
             .db()?;
-        for name in &delta.available_removed {
-            delete.execute(params![name]).db()?;
+        for (architecture, name) in &delta.available_removed {
+            delete.execute(params![architecture, name]).db()?;
         }
     }
 
@@ -1186,16 +1329,21 @@ mod tests {
     }
 
     #[test]
-    fn scan_available_tracks_package_revision() {
+    fn scan_available_tracks_package_revision_and_architecture() {
         let dir = temp_dir();
         let store = Store::open(&dir).expect("open test store");
         fs::write(store.packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
         fs::write(store.packages_dir.join("foo-1.2-4-x86_64.hpkg"), b"hpkg").unwrap();
+        fs::write(store.packages_dir.join("foo-1.2-4-riscv64.hpkg"), b"hpkg").unwrap();
+        fs::write(store.packages_dir.join("bar-1.0-1-any.hpkg"), b"hpkg").unwrap();
 
         let available = store.scan_available();
-        assert!(available.contains("foo-1.2-3"));
-        assert!(available.contains("foo-1.2-4"));
-        assert!(!available.contains("foo-1.2"));
+        assert!(available["x86_64"].contains("foo-1.2-3"));
+        assert!(available["x86_64"].contains("foo-1.2-4"));
+        assert!(!available["x86_64"].contains("foo-1.2"));
+        assert!(available["riscv64"].contains("foo-1.2-4"));
+        assert!(!available["riscv64"].contains("foo-1.2-3"));
+        assert!(available["any"].contains("bar-1.0-1"));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1278,7 +1426,10 @@ mod tests {
             builders: BTreeMap::new(),
             jobs: BTreeMap::new(),
             runs: BTreeMap::new(),
-            available: BTreeSet::from(["baz-2.0-1".to_string(), "qux-1.0-1".to_string()]),
+            available: BTreeMap::from([(
+                "x86_64".to_string(),
+                BTreeSet::from(["baz-2.0-1".to_string(), "qux-1.0-1".to_string()]),
+            )]),
         };
         state.builders.insert(builder_id, builder);
         state.jobs.insert(job_id, job);
@@ -1304,6 +1455,28 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v1_available_packages_to_default_architecture() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).expect("create state dir");
+        {
+            let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open v1 db");
+            conn.execute_batch(
+                "
+                PRAGMA user_version = 1;
+                CREATE TABLE available (name TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
+                INSERT INTO available (name) VALUES ('foo-1.0-1');
+                ",
+            )
+            .expect("create v1 schema");
+        }
+        let store = Store::open_with_architecture(&dir, Some("riscv64")).expect("migrate store");
+        let state = store.load().expect("load migrated state");
+        assert!(state.is_available("riscv64", "foo-1.0-1"));
+        assert!(!state.is_available("x86_64", "foo-1.0-1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn incremental_updates_and_deletes_are_persisted() {
         let dir = temp_dir();
         let mut state = sample_state();
@@ -1315,7 +1488,11 @@ mod tests {
             let builder_id = *state.builders.keys().next().unwrap();
             state.jobs.get_mut(&job_id).unwrap().state = JobState::Succeeded;
             state.jobs.get_mut(&job_id).unwrap().spec.missing.clear();
-            state.available.insert("foo-1.2-3".to_string());
+            state
+                .available
+                .entry("x86_64".to_string())
+                .or_default()
+                .insert("foo-1.2-3".to_string());
             state.builders.get_mut(&builder_id).unwrap().state = BuilderState::Online;
             state.builders.get_mut(&builder_id).unwrap().current_job = None;
             state.processed_revision = None;

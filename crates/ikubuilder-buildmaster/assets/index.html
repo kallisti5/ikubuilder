@@ -62,11 +62,17 @@
   <div class="sub">
     status <span id="build-status" class="pill">?</span>
     · tree <code id="tree-head">?</code>
-    · target <code id="target">?</code>
+    · targets <code id="target">?</code>
     · server <code id="version">?</code>
   </div>
 
   <div class="cards" id="cards"></div>
+
+  <h2>Architectures</h2>
+  <table>
+    <thead><tr><th>architecture</th><th>builders (healthy / total)</th><th>total</th><th>ready</th><th>building</th><th>blocked</th><th>succeeded</th><th>failed</th><th>lost</th></tr></thead>
+    <tbody id="architectures"><tr><td colspan="9" class="empty">no architectures</td></tr></tbody>
+  </table>
 
   <h2>Enqueue builds</h2>
   <form id="enqueue">
@@ -77,6 +83,7 @@
       <option value="repository">repository update</option>
     </select>
     <input type="text" id="ports" placeholder="space separated ports (for mode=ports)">
+    <input type="text" id="architectures" placeholder="architectures (optional, comma/space separated)">
     <label><input type="checkbox" id="force"> force</label>
     <input type="password" id="token" placeholder="token (if required)" style="min-width:160px">
     <button class="primary" type="submit">Enqueue</button>
@@ -91,8 +98,8 @@
 
   <h2>Jobs</h2>
   <table>
-    <thead><tr><th>port</th><th>state</th><th>missing</th><th>attempts</th><th>started</th><th>finished</th><th>log</th><th>error</th></tr></thead>
-    <tbody id="jobs"><tr><td colspan="8" class="empty">no jobs</td></tr></tbody>
+    <thead><tr><th>port</th><th>architecture</th><th>state</th><th>missing</th><th>attempts</th><th>started</th><th>finished</th><th>log</th><th>error</th></tr></thead>
+    <tbody id="jobs"><tr><td colspan="9" class="empty">no jobs</td></tr></tbody>
   </table>
 
 <script>
@@ -139,6 +146,31 @@ function renderCards(counts) {
   ).join("");
 }
 
+function renderArchitectures(architectures, countsByArchitecture, builders) {
+  const archs = architectures || [];
+  if (!archs.length) {
+    $("architectures").innerHTML = '<tr><td colspan="9" class="empty">no architectures</td></tr>';
+    return;
+  }
+  $("architectures").innerHTML = archs.map((arch) => {
+    const counts = (countsByArchitecture && countsByArchitecture[arch]) || {};
+    const archBuilders = (builders || []).filter((b) => (b.target_architecture || b.architecture) === arch);
+    const healthy = archBuilders.filter((b) => b.state === "online" || b.state === "busy").length;
+    return `
+      <tr>
+        <td><strong>${esc(arch)}</strong></td>
+        <td>${healthy} / ${archBuilders.length}</td>
+        <td>${counts.total || 0}</td>
+        <td>${counts.ready || 0}</td>
+        <td>${(counts.assigned || 0) + (counts.running || 0)}</td>
+        <td>${counts.blocked || 0}</td>
+        <td>${counts.succeeded || 0}</td>
+        <td>${counts.failed || 0}</td>
+        <td>${counts.lost || 0}</td>
+      </tr>`;
+  }).join("");
+}
+
 function renderBuilders(builders) {
   if (!builders.length) {
     $("builders").innerHTML = '<tr><td colspan="8" class="empty">no builders registered</td></tr>';
@@ -159,12 +191,13 @@ function renderBuilders(builders) {
 
 function renderJobs(jobs) {
   if (!jobs.length) {
-    $("jobs").innerHTML = '<tr><td colspan="8" class="empty">no jobs</td></tr>';
+    $("jobs").innerHTML = '<tr><td colspan="9" class="empty">no jobs</td></tr>';
     return;
   }
   $("jobs").innerHTML = jobs.map((j) => `
     <tr>
       <td><strong>${esc(j.spec.port_id)}</strong><br><span class="empty">${esc(j.spec.recipe_path)}</span></td>
+      <td>${esc(j.spec.target_architecture)}</td>
       <td>${statePill(j.state)}</td>
       <td>${j.spec.missing.length ? j.spec.missing.map(esc).join("<br>") : "—"}</td>
       <td>${j.attempts}</td>
@@ -180,9 +213,13 @@ async function refresh() {
     const status = await api("/api/v1/status");
     $("build-status").textContent = status.build_status;
     $("tree-head").textContent = (status.ports_tree_head || "?").slice(0, 12);
-    $("target").textContent = status.target_architecture;
+    const architectures = status.architectures && status.architectures.length
+      ? status.architectures
+      : (status.target_architecture ? [status.target_architecture] : []);
+    $("target").textContent = architectures.length ? architectures.join(", ") : status.target_architecture;
     $("version").textContent = status.version;
     renderCards(status.counts);
+    renderArchitectures(architectures, status.counts_by_architecture, status.builders);
     renderBuilders(status.builders);
     renderJobs(status.jobs);
   } catch (error) {
@@ -197,7 +234,9 @@ $("enqueue").addEventListener("submit", async (event) => {
   if (token) localStorage.setItem("ikubuilder-token", token);
   const mode = $("mode").value;
   const ports = $("ports").value.trim().split(/\s+/).filter(Boolean);
+  const architectures = $("architectures").value.trim().split(/[\s,]+/).filter(Boolean);
   const body = { mode, ports, force: $("force").checked };
+  if (architectures.length) body.architectures = architectures;
   const msg = $("enqueue-msg");
   msg.textContent = "submitting…";
   msg.className = "msg";

@@ -228,10 +228,17 @@ State {
     builders:  id -> BuilderInfo,
     jobs:      id -> BuildJob,
     runs:      id -> BuildRun,
-    available: set of versioned package names,
+    available: architecture -> set of versioned package names,
     processed_revision, build_status, ...
 }
 ```
+
+A single buildmaster holds one lazily-created `Repository` context per target
+architecture. The known architecture set combines the configured default,
+repeatable `--architecture` flags, and `target_architecture` values reported by
+registered builders. Shared package and recipe-cache directories are scanned
+per target architecture so packages only satisfy dependencies for their own
+architecture (plus `any` packages).
 
 State is persisted to `<data-dir>/state.db`, a normalized SQLite database in WAL
 mode. The in-memory `State` is compared with the last committed snapshot so each
@@ -241,19 +248,23 @@ transaction. Logs are append-only files per job; packages are files in
 
 ### Scheduling
 
-`apply_plan` converts `BuildPlanItem`s into `BuildJob`s. A job is `Ready` when
-`missing` is empty, otherwise `Blocked`. `recompute_ready` promotes blocked jobs
-when all missing package names are in `available`.
+`apply_plan`/`apply_plans` convert `BuildPlanItem`s into `BuildJob`s, stamping
+each job with the planned repository's target architecture. A job is `Ready`
+when `missing` is empty, otherwise `Blocked`. `recompute_ready` promotes blocked
+jobs when all missing package names are available for that job's architecture.
 
 `claim` picks the oldest ready job for the builder's target architecture and
 moves it to `Assigned`. Heartbeats move it to `Running` and refresh the lease. A
 background ticker marks builders lost after the heartbeat timeout, requeues
-their jobs up to `--max-attempts`, and fails them after that.
+their jobs up to `--max-attempts`, and fails them after that. Jobs for an
+architecture with only lost/offline builders remain queued until a matching
+builder claims them.
 
 On success the server verifies that every expected `.hpkg` was uploaded (and
 checks optional size/SHA-256 metadata), adds the produced versioned names to
-`available`, and promotes dependents. On failure it marks direct and transitive
-dependents `Lost`.
+that artifact architecture's available set, and promotes dependents for that
+architecture. On failure it marks direct and transitive dependents on the same
+architecture `Lost`.
 
 ### Pull-based protocol
 
@@ -270,8 +281,8 @@ Builders are clients; the server is the only listener. The protocol is in
 | POST | `/api/v1/jobs/{id}/complete` | success/failure and metadata |
 | GET | `/api/v1/system-packages?architecture=<arch>` | list base system packages for an architecture |
 | GET | `/api/v1/packages/{name}?architecture=<arch>` | download a dependency or system package |
-| POST | `/api/v1/enqueue` | enqueue ports/everything/changed |
-| GET | `/api/v1/status` | dashboard/status snapshot |
+| POST | `/api/v1/enqueue` | enqueue ports/everything/changed for all known or selected architectures |
+| GET | `/api/v1/status` | dashboard/status snapshot with per-architecture counts |
 
 An optional shared token is checked through `Authorization: Bearer ...` or
 `X-Ikubuilder-Token`.

@@ -587,14 +587,7 @@ impl<'a> BuildGraph<'a> {
                         requirement: requirement.clone(),
                         provider: provider.revisioned_name(),
                     };
-                    self.visit(
-                        provider_port_id,
-                        false,
-                        Some(edge),
-                        state,
-                        stack,
-                        resolved,
-                    )?;
+                    self.visit(provider_port_id, false, Some(edge), state, stack, resolved)?;
                     missing.insert(provider.revisioned_name());
                 } else {
                     // A record without a port cannot be built.
@@ -739,7 +732,11 @@ impl fmt::Display for AnalysisEdge {
         write!(
             f,
             "{} requires '{}' ({}) -> {} (matched package '{}')",
-            self.from, self.requirement.value, self.requirement.source(), self.to, self.provider
+            self.from,
+            self.requirement.value,
+            self.requirement.source(),
+            self.to,
+            self.provider
         )
     }
 }
@@ -829,7 +826,11 @@ impl fmt::Display for DependencyEdge {
         write!(
             f,
             "{} requires '{}' ({}) -> {} (matched package '{}')",
-            self.from, self.requirement.value, self.requirement.source(), self.to, self.provider
+            self.from,
+            self.requirement.value,
+            self.requirement.source(),
+            self.to,
+            self.provider
         )
     }
 }
@@ -880,11 +881,9 @@ fn requirements_for(port: &Port, is_root: bool) -> Vec<Requirement> {
             continue;
         }
         requirements.extend(
-            package
-                .keys
-                .build_requires
-                .iter()
-                .map(|value| Requirement::new(value, RequirementKind::BuildRequires, &package.name)),
+            package.keys.build_requires.iter().map(|value| {
+                Requirement::new(value, RequirementKind::BuildRequires, &package.name)
+            }),
         );
         requirements.extend(package.keys.build_prerequires.iter().map(|value| {
             Requirement::new(value, RequirementKind::BuildPrerequires, &package.name)
@@ -899,11 +898,11 @@ fn requirements_for(port: &Port, is_root: bool) -> Vec<Requirement> {
             );
         }
     }
-    requirements.extend(scriptlets::scriptlet_prerequirements(
-        triple_name.as_deref(),
-    ).into_iter().map(|value| {
-        Requirement::new(&value, RequirementKind::ScriptletPrerequisite, "")
-    }));
+    requirements.extend(
+        scriptlets::scriptlet_prerequirements(triple_name.as_deref())
+            .into_iter()
+            .map(|value| Requirement::new(&value, RequirementKind::ScriptletPrerequisite, "")),
+    );
     requirements.sort_by(|a, b| {
         a.value
             .cmp(&b.value)
@@ -939,6 +938,22 @@ pub fn revisioned_name_from_hpkg(filename: &str) -> Option<String> {
     }
     let name_and_version = parts.next()?;
     Some(format!("{}-{}", name_and_version, revision))
+}
+
+/// Derive the packaging architecture from an `.hpkg` filename.
+pub fn architecture_from_hpkg(filename: &str) -> Option<String> {
+    let stem = filename.strip_suffix(".hpkg")?;
+    let mut parts = stem.rsplitn(3, '-');
+    let architecture = parts.next()?;
+    let revision = parts.next()?;
+    if architecture.is_empty() || !revision.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let name_and_version = parts.next()?;
+    if name_and_version.is_empty() {
+        return None;
+    }
+    Some(architecture.to_ascii_lowercase())
 }
 
 /// Collect records for packages already present in a package directory.
@@ -1048,9 +1063,7 @@ pub fn read_hpkg_record(path: &Path) -> Option<PackageRecord> {
 /// The `package` tool reports the Haiku package version as `version-revision`.
 fn split_version_revision(value: &str) -> (String, u32) {
     if let Some((base, revision)) = value.rsplit_once('-') {
-        if !base.is_empty()
-            && !revision.is_empty()
-            && revision.chars().all(|c| c.is_ascii_digit())
+        if !base.is_empty() && !revision.is_empty() && revision.chars().all(|c| c.is_ascii_digit())
         {
             if let Ok(revision) = revision.parse::<u32>() {
                 return (base.to_string(), revision);
@@ -1122,6 +1135,19 @@ mod tests {
             Some("foo_bar-2.0-1")
         );
         assert_eq!(revisioned_name_from_hpkg("not-a-package.txt"), None);
+    }
+
+    #[test]
+    fn architecture_from_hpkg_reads_suffix() {
+        assert_eq!(
+            architecture_from_hpkg("foo-1.2-3-x86_64.hpkg").as_deref(),
+            Some("x86_64")
+        );
+        assert_eq!(
+            architecture_from_hpkg("foo_bar-2.0-1-ANY.hpkg").as_deref(),
+            Some("any")
+        );
+        assert_eq!(architecture_from_hpkg("not-a-package.txt"), None);
     }
 
     #[test]

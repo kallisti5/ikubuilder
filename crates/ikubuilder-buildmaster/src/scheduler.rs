@@ -116,7 +116,14 @@ pub fn compute_targets(
     }
 }
 
-/// Add a computed plan to the server state.
+/// A build plan for one target architecture.
+pub struct PlannedArchitecture<'a> {
+    pub repository: &'a Repository,
+    pub plan: Vec<BuildPlanItem>,
+}
+
+/// Add a computed plan for one repository to the server state.
+#[cfg(test)]
 pub fn apply_plan(
     state: &mut State,
     store: &Store,
@@ -125,111 +132,129 @@ pub fn apply_plan(
     repository: &Repository,
     now: u64,
 ) -> ikubuilder_core::Result<EnqueueResponse> {
+    apply_plans(
+        state,
+        store,
+        vec![PlannedArchitecture { repository, plan }],
+        request,
+        now,
+    )
+}
+
+/// Add computed plans for one or more target architectures to the server
+/// state, creating a single build run containing all resulting jobs.
+pub fn apply_plans(
+    state: &mut State,
+    store: &Store,
+    plans: Vec<PlannedArchitecture<'_>>,
+    request: &EnqueueRequest,
+    now: u64,
+) -> ikubuilder_core::Result<EnqueueResponse> {
     let run_id = Uuid::new_v4();
     let mut skipped = Vec::new();
     let mut job_ids = Vec::new();
     let mut deferred_changed_revision = false;
-    let tree = &repository.config.tree_path;
 
-    for item in plan {
-        if state
-            .jobs
-            .values()
-            .any(|job| job.spec.port_id == item.port_id && !job.state.is_terminal())
-        {
-            if request.mode == EnqueueMode::Changed {
-                // The active job was planned against an earlier source or
-                // recipe revision. This changed run cannot claim the new
-                // revision was processed until the port can be planned again.
-                deferred_changed_revision = true;
+    for planned in plans {
+        let repository = planned.repository;
+        let target_architecture = repository.platform.target_architecture.to_string();
+        let tree = &repository.config.tree_path;
+        for item in planned.plan {
+            if state.jobs.values().any(|job| {
+                job.spec.port_id == item.port_id
+                    && job.spec.target_architecture == target_architecture
+                    && !job.state.is_terminal()
+            }) {
+                if request.mode == EnqueueMode::Changed {
+                    // The active job was planned against an earlier source or
+                    // recipe revision. This changed run cannot claim the new
+                    // revision was processed until the port can be planned again.
+                    deferred_changed_revision = true;
+                }
+                skipped.push(SkippedPort {
+                    port: item.port_id.clone(),
+                    architecture: Some(target_architecture.clone()),
+                    reason: "already queued or building".to_string(),
+                });
+                continue;
             }
-            skipped.push(SkippedPort {
-                port: item.port_id.clone(),
-                reason: "already queued or building".to_string(),
-            });
-            continue;
-        }
 
-        let already_available = !request.force
-            && !item.produces.is_empty()
-            && item
+            let already_available = !request.force
+                && !item.produces.is_empty()
+                && item.produces.iter().all(|artifact| {
+                    state.is_available(&target_architecture, &artifact.versioned_name)
+                });
+            if already_available {
+                skipped.push(SkippedPort {
+                    port: item.port_id.clone(),
+                    architecture: Some(target_architecture.clone()),
+                    reason: "all packages already exist (revision bump required)".to_string(),
+                });
+                continue;
+            }
+
+            let recipe_path = item
+                .recipe_path
+                .strip_prefix(tree)
+                .unwrap_or(&item.recipe_path)
+                .display()
+                .to_string();
+
+            let artifacts: Vec<ArtifactSpec> = item
                 .produces
                 .iter()
-                .all(|artifact| state.available.contains(&artifact.versioned_name));
-        if already_available {
-            state.available.extend(
-                item.produces
-                    .iter()
-                    .map(|artifact| artifact.versioned_name.clone()),
-            );
-            skipped.push(SkippedPort {
-                port: item.port_id.clone(),
-                reason: "all packages already exist (revision bump required)".to_string(),
-            });
-            continue;
-        }
-
-        let recipe_path = item
-            .recipe_path
-            .strip_prefix(tree)
-            .unwrap_or(&item.recipe_path)
-            .display()
-            .to_string();
-
-        let artifacts: Vec<ArtifactSpec> = item
-            .produces
-            .iter()
-            .map(|artifact| ArtifactSpec {
-                name: artifact.name.clone(),
-                version: artifact.version.clone(),
-                versioned_name: artifact.versioned_name.clone(),
-                hpkg_name: artifact.hpkg_name.clone(),
-                architecture: artifact.architecture.clone(),
-                extension: artifact.extension.clone(),
-            })
-            .collect();
-
-        let spec = JobSpec {
-            port_id: item.port_id.clone(),
-            port_name: item.port_name.clone(),
-            version: item.version.clone(),
-            revision: item.revision,
-            category: item.category.clone(),
-            recipe_path,
-            target_architecture: repository.platform.target_architecture.to_string(),
-            secondary_architecture: None,
-            tree_revision: if state.ports_tree_head.is_empty() {
-                None
-            } else {
-                Some(state.ports_tree_head.clone())
-            },
-            artifacts,
-            dependencies: item
-                .dependencies
-                .iter()
-                .map(|dependency| PackageRef {
-                    versioned_name: dependency.versioned_name.clone(),
-                    hpkg_name: dependency.hpkg_name.clone(),
-                    present: dependency.present,
+                .map(|artifact| ArtifactSpec {
+                    name: artifact.name.clone(),
+                    version: artifact.version.clone(),
+                    versioned_name: artifact.versioned_name.clone(),
+                    hpkg_name: artifact.hpkg_name.clone(),
+                    architecture: artifact.architecture.clone(),
+                    extension: artifact.extension.clone(),
                 })
-                .collect(),
-            produces: item
-                .produces
-                .iter()
-                .map(|artifact| artifact.versioned_name.clone())
-                .collect(),
-            missing: item.missing.clone(),
-            present: item.present.clone(),
-        };
+                .collect();
 
-        let initial = if spec.missing.is_empty() {
-            JobState::Ready
-        } else {
-            JobState::Blocked
-        };
-        let job = BuildJob::new(spec, initial, now);
-        job_ids.push(job.id);
-        state.jobs.insert(job.id, job);
+            let spec = JobSpec {
+                port_id: item.port_id.clone(),
+                port_name: item.port_name.clone(),
+                version: item.version.clone(),
+                revision: item.revision,
+                category: item.category.clone(),
+                recipe_path,
+                target_architecture: target_architecture.clone(),
+                secondary_architecture: None,
+                tree_revision: if state.ports_tree_head.is_empty() {
+                    None
+                } else {
+                    Some(state.ports_tree_head.clone())
+                },
+                artifacts,
+                dependencies: item
+                    .dependencies
+                    .iter()
+                    .map(|dependency| PackageRef {
+                        versioned_name: dependency.versioned_name.clone(),
+                        hpkg_name: dependency.hpkg_name.clone(),
+                        present: dependency.present,
+                    })
+                    .collect(),
+                produces: item
+                    .produces
+                    .iter()
+                    .map(|artifact| artifact.versioned_name.clone())
+                    .collect(),
+                missing: item.missing.clone(),
+                present: item.present.clone(),
+            };
+
+            let initial = if spec.missing.is_empty() {
+                JobState::Ready
+            } else {
+                JobState::Blocked
+            };
+            let job = BuildJob::new(spec, initial, now);
+            job_ids.push(job.id);
+            state.jobs.insert(job.id, job);
+        }
     }
 
     let effective_revision = if request.mode == EnqueueMode::Changed {
@@ -297,11 +322,21 @@ pub fn apply_plan(
 /// Move blocked jobs to ready once all of their missing packages are
 /// available.
 pub fn recompute_ready(state: &mut State, now: u64) {
-    let available = state.available.clone();
-    for job in state.jobs.values_mut() {
-        if job.state == JobState::Blocked
-            && job.spec.missing.iter().all(|name| available.contains(name))
-        {
+    let ready_jobs: Vec<Uuid> = state
+        .jobs
+        .values()
+        .filter(|job| {
+            job.state == JobState::Blocked
+                && job
+                    .spec
+                    .missing
+                    .iter()
+                    .all(|name| state.is_available(&job.spec.target_architecture, name))
+        })
+        .map(|job| job.id)
+        .collect();
+    for job_id in ready_jobs {
+        if let Some(job) = state.jobs.get_mut(&job_id) {
             job.state = JobState::Ready;
             job.updated_at = now;
         }
@@ -338,9 +373,7 @@ pub fn register_builder(
         let orphaned: Vec<Uuid> = state
             .jobs
             .values()
-            .filter(|job| {
-                job.state.is_active() && job.assigned_to == Some(id)
-            })
+            .filter(|job| job.state.is_active() && job.assigned_to == Some(id))
             .map(|job| job.id)
             .collect();
         for job_id in orphaned {
@@ -448,22 +481,17 @@ pub fn claim(
         return Err(ikubuilder_core::Error::msg("builder is marked lost"));
     }
     if let Some(current_job) = builder.current_job {
-        let still_active = state.jobs.get(&current_job).is_some_and(|job| {
-            job.state.is_active() && job.assigned_to == Some(builder_id)
-        });
+        let still_active = state
+            .jobs
+            .get(&current_job)
+            .is_some_and(|job| job.state.is_active() && job.assigned_to == Some(builder_id));
         if still_active {
             // A builder only asks for work when it is idle. If the server still
             // thinks it owns an active job, the agent abandoned it (for example
             // its completion request failed). Requeue it instead of returning
             // no work forever while heartbeats keep the lease alive.
-            let failed = release_abandoned_job(
-                state,
-                store,
-                current_job,
-                builder_id,
-                now,
-                max_attempts,
-            );
+            let failed =
+                release_abandoned_job(state, store, current_job, builder_id, now, max_attempts);
             if failed {
                 propagate_lost(state, &current_job, now);
                 finish_runs(state, now);
@@ -746,10 +774,25 @@ pub fn complete(
         job.error = error.clone();
         if success {
             job.state = JobState::Succeeded;
-            let produces = job.spec.produces.clone();
-            state.available.extend(produces);
         } else {
             job.state = JobState::Failed;
+        }
+    }
+
+    if success {
+        if job.spec.artifacts.is_empty() {
+            for produce in &job.spec.produces {
+                state.mark_available(&job.spec.target_architecture, produce.clone());
+            }
+        } else {
+            for artifact in &job.spec.artifacts {
+                let architecture = if artifact.architecture.is_empty() {
+                    &job.spec.target_architecture
+                } else {
+                    &artifact.architecture
+                };
+                state.mark_available(architecture, artifact.versioned_name.clone());
+            }
         }
     }
 
@@ -776,11 +819,11 @@ pub fn complete(
 
 /// Mark jobs that depend on a failed job as lost, transitively.
 fn propagate_lost(state: &mut State, failed_job_id: &Uuid, now: u64) {
-    let mut lost_packages: BTreeSet<String> = state
-        .jobs
-        .get(failed_job_id)
-        .map(|job| job.spec.produces.iter().cloned().collect())
-        .unwrap_or_default();
+    let Some(failed_job) = state.jobs.get(failed_job_id) else {
+        return;
+    };
+    let failed_architecture = failed_job.spec.target_architecture.clone();
+    let mut lost_packages: BTreeSet<String> = failed_job.spec.produces.iter().cloned().collect();
 
     let mut queue: VecDeque<String> = lost_packages.iter().cloned().collect();
     while let Some(package) = queue.pop_front() {
@@ -788,7 +831,8 @@ fn propagate_lost(state: &mut State, failed_job_id: &Uuid, now: u64) {
             .jobs
             .values()
             .filter(|job| {
-                matches!(job.state, JobState::Blocked | JobState::Ready)
+                job.spec.target_architecture == failed_architecture
+                    && matches!(job.state, JobState::Blocked | JobState::Ready)
                     && job.spec.missing.contains(&package)
             })
             .map(|job| job.id)
@@ -909,9 +953,7 @@ pub fn expire_leases(
         .filter(|job| {
             job.state.is_active()
                 && match job.assigned_to {
-                    Some(id) => {
-                        !state.builders.contains_key(&id) || lost_builders.contains(&id)
-                    }
+                    Some(id) => !state.builders.contains_key(&id) || lost_builders.contains(&id),
                     None => true,
                 }
         })
@@ -969,6 +1011,16 @@ mod tests {
     use std::path::PathBuf;
 
     fn make_job(port: &str, state: JobState, missing: &[&str], produces: &[&str]) -> BuildJob {
+        make_job_for_arch(port, "x86_64", state, missing, produces)
+    }
+
+    fn make_job_for_arch(
+        port: &str,
+        architecture: &str,
+        state: JobState,
+        missing: &[&str],
+        produces: &[&str],
+    ) -> BuildJob {
         let spec = JobSpec {
             port_id: format!("{}-1.0", port),
             port_name: port.to_string(),
@@ -976,7 +1028,7 @@ mod tests {
             revision: 1,
             category: "test".to_string(),
             recipe_path: format!("test/{}/1.0.recipe", port),
-            target_architecture: "x86_64".to_string(),
+            target_architecture: architecture.to_string(),
             secondary_architecture: None,
             tree_revision: None,
             artifacts: Vec::new(),
@@ -989,22 +1041,26 @@ mod tests {
     }
 
     fn test_repository(dir: &std::path::Path) -> Repository {
+        test_repository_for(dir, "x86_64")
+    }
+
+    fn test_repository_for(dir: &std::path::Path, architecture: &str) -> Repository {
         let tree = dir.join("tree");
         fs::create_dir_all(&tree).expect("create tree");
         let config = Config::for_builder(
             tree,
             dir.join("work"),
             "Test <test@example.com>".to_string(),
-            Arch::new("x86_64"),
+            Arch::new(architecture),
             Vec::new(),
             None,
         )
         .expect("builder config");
         let platform = Platform {
             kind: PlatformKind::BuildMaster,
-            architecture: Arch::new("x86_64"),
-            machine_triple: "x86_64-unknown-haiku".to_string(),
-            target_architecture: Arch::new("x86_64"),
+            architecture: Arch::new(architecture),
+            machine_triple: format!("{architecture}-unknown-haiku"),
+            target_architecture: Arch::new(architecture),
             secondary_target_architectures: Vec::new(),
             system_packages_directory: None,
         };
@@ -1012,6 +1068,16 @@ mod tests {
     }
 
     fn plan_item(port: &str, version: &str, revision: u32, revisioned: &str) -> BuildPlanItem {
+        plan_item_for_arch(port, version, revision, revisioned, "x86_64")
+    }
+
+    fn plan_item_for_arch(
+        port: &str,
+        version: &str,
+        revision: u32,
+        revisioned: &str,
+        architecture: &str,
+    ) -> BuildPlanItem {
         BuildPlanItem {
             port_id: format!("{}-{}", port, version),
             port_name: port.to_string(),
@@ -1023,8 +1089,8 @@ mod tests {
                 name: port.to_string(),
                 version: version.to_string(),
                 versioned_name: revisioned.to_string(),
-                hpkg_name: format!("{}-x86_64.hpkg", revisioned),
-                architecture: "x86_64".to_string(),
+                hpkg_name: format!("{}-{}.hpkg", revisioned, architecture),
+                architecture: architecture.to_string(),
                 extension: String::new(),
             }],
             dependencies: Vec::new(),
@@ -1054,6 +1120,7 @@ mod tests {
         let request = EnqueueRequest {
             mode: EnqueueMode::Changed,
             ports: Vec::new(),
+            architectures: Vec::new(),
             revision: None,
             force: false,
         };
@@ -1134,9 +1201,45 @@ mod tests {
         recompute_ready(&mut state, 1);
         assert_eq!(state.jobs[&id].state, JobState::Blocked);
 
-        state.available.insert("foo-1.0".to_string());
+        state
+            .available
+            .entry("x86_64".to_string())
+            .or_default()
+            .insert("foo-1.0".to_string());
         recompute_ready(&mut state, 2);
         assert_eq!(state.jobs[&id].state, JobState::Ready);
+    }
+
+    #[test]
+    fn readiness_is_scoped_per_architecture() {
+        let mut state = State::default();
+        let x86 = make_job_for_arch(
+            "bar",
+            "x86_64",
+            JobState::Blocked,
+            &["foo-1.0"],
+            &["bar-1.0"],
+        );
+        let riscv = make_job_for_arch(
+            "bar",
+            "riscv64",
+            JobState::Blocked,
+            &["foo-1.0"],
+            &["bar-1.0"],
+        );
+        let x86_id = x86.id;
+        let riscv_id = riscv.id;
+        state.jobs.insert(x86_id, x86);
+        state.jobs.insert(riscv_id, riscv);
+
+        state.mark_available("x86_64", "foo-1.0");
+        recompute_ready(&mut state, 2);
+        assert_eq!(state.jobs[&x86_id].state, JobState::Ready);
+        assert_eq!(state.jobs[&riscv_id].state, JobState::Blocked);
+
+        state.mark_available("riscv64", "foo-1.0");
+        recompute_ready(&mut state, 3);
+        assert_eq!(state.jobs[&riscv_id].state, JobState::Ready);
     }
 
     #[test]
@@ -1159,6 +1262,127 @@ mod tests {
 
         assert_eq!(state.jobs[&direct_id].state, JobState::Lost);
         assert_eq!(state.jobs[&indirect_id].state, JobState::Lost);
+    }
+
+    #[test]
+    fn failure_propagation_is_scoped_per_architecture() {
+        let mut state = State::default();
+        let failed = make_job_for_arch("foo", "x86_64", JobState::Failed, &[], &["foo-1.0"]);
+        let failed_id = failed.id;
+        state.jobs.insert(failed_id, failed);
+        let x86_dependent = make_job_for_arch(
+            "bar",
+            "x86_64",
+            JobState::Blocked,
+            &["foo-1.0"],
+            &["bar-1.0"],
+        );
+        let riscv_dependent = make_job_for_arch(
+            "bar",
+            "riscv64",
+            JobState::Blocked,
+            &["foo-1.0"],
+            &["bar-1.0"],
+        );
+        let x86_id = x86_dependent.id;
+        let riscv_id = riscv_dependent.id;
+        state.jobs.insert(x86_id, x86_dependent);
+        state.jobs.insert(riscv_id, riscv_dependent);
+
+        propagate_lost(&mut state, &failed_id, 1);
+
+        assert_eq!(state.jobs[&x86_id].state, JobState::Lost);
+        assert_eq!(state.jobs[&riscv_id].state, JobState::Blocked);
+    }
+
+    #[test]
+    fn apply_plans_creates_jobs_per_architecture_and_checks_availability_per_arch() {
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-multi-plan-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let store = Store::open(dir.join("data")).expect("open store");
+        let x86_repository = test_repository_for(&dir, "x86_64");
+        let riscv_repository = test_repository_for(&dir, "riscv64");
+        let mut state = State::default();
+        state.mark_available("x86_64", "foo-1.0-1");
+        let request = EnqueueRequest {
+            mode: EnqueueMode::Ports,
+            ports: Vec::new(),
+            architectures: Vec::new(),
+            revision: None,
+            force: false,
+        };
+
+        let response = apply_plans(
+            &mut state,
+            &store,
+            vec![
+                PlannedArchitecture {
+                    repository: &x86_repository,
+                    plan: vec![plan_item("foo", "1.0", 1, "foo-1.0-1")],
+                },
+                PlannedArchitecture {
+                    repository: &riscv_repository,
+                    plan: vec![plan_item_for_arch("foo", "1.0", 1, "foo-1.0-1", "riscv64")],
+                },
+            ],
+            &request,
+            10,
+        )
+        .expect("apply multi-arch plans");
+        assert_eq!(response.jobs, 1);
+        assert!(response.skipped.iter().any(|skipped| {
+            skipped.port == "foo-1.0"
+                && skipped.architecture.as_deref() == Some("x86_64")
+                && skipped.reason.contains("already exist")
+        }));
+        let riscv_job = state.jobs.values().next().expect("riscv job");
+        assert_eq!(riscv_job.spec.target_architecture, "riscv64");
+
+        let duplicate = apply_plans(
+            &mut state,
+            &store,
+            vec![PlannedArchitecture {
+                repository: &riscv_repository,
+                plan: vec![plan_item_for_arch("foo", "1.0", 1, "foo-1.0-1", "riscv64")],
+            }],
+            &request,
+            11,
+        )
+        .expect("apply duplicate riscv plan");
+        assert_eq!(duplicate.jobs, 0);
+        assert!(duplicate.skipped.iter().any(|skipped| {
+            skipped.architecture.as_deref() == Some("riscv64")
+                && skipped.reason.contains("already queued")
+        }));
+
+        let mut forced = request;
+        forced.force = true;
+        let separate = apply_plans(
+            &mut state,
+            &store,
+            vec![PlannedArchitecture {
+                repository: &x86_repository,
+                plan: vec![plan_item("foo", "1.0", 1, "foo-1.0-1")],
+            }],
+            &forced,
+            12,
+        )
+        .expect("apply forced x86 plan");
+        assert_eq!(separate.jobs, 1);
+        assert_eq!(state.jobs.len(), 2);
+        assert_eq!(
+            state
+                .jobs
+                .values()
+                .filter(|job| job.spec.port_id == "foo-1.0")
+                .count(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1325,10 +1549,8 @@ mod tests {
     }
 
     fn test_store() -> (Store, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ikubuilder-buildmaster-test-{}",
-            Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ikubuilder-buildmaster-test-{}", Uuid::new_v4()));
         let store = Store::open(&dir).expect("open test store");
         (store, dir)
     }
@@ -1506,9 +1728,7 @@ mod tests {
         )
         .unwrap();
         assert!(cancel);
-        assert!(
-            claim(&mut state, &store, builder_id, old_generation, 6, 3).is_err()
-        );
+        assert!(claim(&mut state, &store, builder_id, old_generation, 6, 3).is_err());
         assert_eq!(state.jobs[&job_id].state, JobState::Ready);
 
         let claimed = claim(&mut state, &store, builder_id, info.generation, 6, 3)
@@ -1531,8 +1751,12 @@ mod tests {
             .store_staged_artifact(job_id, 2, &artifact.hpkg_name, b"stale")
             .unwrap();
         assert_ne!(
-            store.staged_artifact_path(job_id, 2, &artifact.hpkg_name).unwrap(),
-            store.staged_artifact_path(job_id, 3, &artifact.hpkg_name).unwrap()
+            store
+                .staged_artifact_path(job_id, 2, &artifact.hpkg_name)
+                .unwrap(),
+            store
+                .staged_artifact_path(job_id, 3, &artifact.hpkg_name)
+                .unwrap()
         );
 
         let completion = |builder_generation: u64, attempt: u32| JobCompletion {
@@ -1602,15 +1826,8 @@ mod tests {
         builder.current_job = Some(job_id);
 
         let generation = builder_generation(&state, builder_id);
-        let cancel = heartbeat(
-            &mut state,
-            &store,
-            builder_id,
-            generation,
-            Some(job_id),
-            10,
-        )
-        .unwrap();
+        let cancel =
+            heartbeat(&mut state, &store, builder_id, generation, Some(job_id), 10).unwrap();
         assert!(!cancel);
         assert_eq!(state.builders[&builder_id].current_job, None);
         assert_eq!(state.builders[&builder_id].state, BuilderState::Online);
@@ -1781,7 +1998,8 @@ mod tests {
         assert_eq!(state.jobs[&job_id].state, JobState::Succeeded);
         assert!(store.artifact_path(&artifact.hpkg_name).unwrap().is_file());
         assert!(!store.staging_dir.join(job_id.to_string()).exists());
-        assert!(state.available.contains("foo-1.2-3"));
+        assert!(state.is_available("x86_64", "foo-1.2-3"));
+        assert!(!state.is_available("riscv64", "foo-1.2-3"));
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1839,7 +2057,7 @@ mod tests {
             .contains("missing artifact metadata"));
         assert!(!store.artifact_path(&artifact.hpkg_name).unwrap().exists());
         assert!(!store.staging_dir.join(job_id.to_string()).exists());
-        assert!(!state.available.contains("foo-1.2-3"));
+        assert!(!state.is_available("x86_64", "foo-1.2-3"));
 
         let _ = std::fs::remove_dir_all(dir);
     }
