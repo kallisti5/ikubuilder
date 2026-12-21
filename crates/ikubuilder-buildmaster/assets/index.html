@@ -83,7 +83,9 @@
       <option value="repository">repository update</option>
     </select>
     <input type="text" id="ports" placeholder="space separated ports (for mode=ports)">
-    <input type="text" id="architectures" placeholder="architectures (optional, comma/space separated)">
+    <select id="architecture" aria-label="Target architecture" title="Target architecture">
+      <option value="">All</option>
+    </select>
     <label><input type="checkbox" id="force"> force</label>
     <input type="password" id="token" placeholder="token (if required)" style="min-width:160px">
     <button class="primary" type="submit">Enqueue</button>
@@ -144,6 +146,16 @@ function renderCards(counts) {
   $("cards").innerHTML = items.map(([label, num]) =>
     `<div class="card"><div class="num">${num}</div><div class="label">${label}</div></div>`
   ).join("");
+}
+
+function renderArchitectureOptions(architectures) {
+  const select = $("architecture");
+  const selected = select.value;
+  const archs = architectures || [];
+  select.innerHTML = ['<option value="">All</option>']
+    .concat(archs.map((arch) => `<option value="${esc(arch)}">${esc(arch)}</option>`))
+    .join("");
+  select.value = archs.includes(selected) ? selected : "";
 }
 
 function renderArchitectures(architectures, countsByArchitecture, builders) {
@@ -219,6 +231,7 @@ async function refresh() {
     $("target").textContent = architectures.length ? architectures.join(", ") : status.target_architecture;
     $("version").textContent = status.version;
     renderCards(status.counts);
+    renderArchitectureOptions(architectures);
     renderArchitectures(architectures, status.counts_by_architecture, status.builders);
     renderBuilders(status.builders);
     renderJobs(status.jobs);
@@ -234,9 +247,9 @@ $("enqueue").addEventListener("submit", async (event) => {
   if (token) localStorage.setItem("ikubuilder-token", token);
   const mode = $("mode").value;
   const ports = $("ports").value.trim().split(/\s+/).filter(Boolean);
-  const architectures = $("architectures").value.trim().split(/[\s,]+/).filter(Boolean);
+  const architecture = $("architecture").value;
   const body = { mode, ports, force: $("force").checked };
-  if (architectures.length) body.architectures = architectures;
+  if (architecture) body.architectures = [architecture];
   const msg = $("enqueue-msg");
   msg.textContent = "submitting…";
   msg.className = "msg";
