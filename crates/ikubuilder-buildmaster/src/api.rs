@@ -85,6 +85,7 @@ impl AppState {
         if let Some(shared) = self.repositories.read().await.get(&architecture).cloned() {
             return Ok(shared);
         }
+        self.store.ensure_architecture_repository(&architecture)?;
 
         let base_config = self.base_config.clone();
         let base_platform = self.base_platform.clone();
@@ -296,8 +297,14 @@ async fn register(
     Json(registration): Json<BuilderRegistration>,
 ) -> Result<Json<BuilderInfo>, ApiFailure> {
     authorize(&app, &headers, registration.token.as_deref())?;
-    let mut state = app.state.write().await;
-    let info = scheduler::register_builder(&mut state, &app.store, registration, util::now_secs())?;
+    let info = {
+        let mut state = app.state.write().await;
+        scheduler::register_builder(&mut state, &app.store, registration, util::now_secs())?
+    };
+    if !info.target_architecture.is_empty() {
+        app.store
+            .ensure_architecture_repository(&info.target_architecture)?;
+    }
     Ok(Json(info))
 }
 
@@ -463,7 +470,11 @@ async fn get_package(
     Query(query): Query<PackageQuery>,
 ) -> Result<Response, ApiFailure> {
     authorize(&app, &headers, None)?;
-    let artifact = app.store.artifact_path(&name)?;
+    let requested_architecture = query
+        .architecture
+        .as_deref()
+        .unwrap_or(&app.default_architecture);
+    let artifact = app.store.artifact_path_for(&name, requested_architecture)?;
     let path = if artifact.is_file() {
         artifact
     } else if let Some(directory) =

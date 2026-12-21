@@ -80,16 +80,15 @@ configuration so that everything lives under `--data-dir`.
   repository/       shared recipe caches and dependency metadata
   repositories/     per-architecture package repositories
     <architecture>/
-      packages/     canonical .hpkg files for that architecture
-    any/
-      packages/     architecture-independent .hpkg files
+      packages/     canonical .hpkg files for that architecture, including any packages
 ```
 
-Buildmaster package files live under `repositories/<architecture>/packages/`
-(or `repositories/any/packages/` for architecture-independent packages), ready
-to sit beside future per-architecture repository metadata. On startup, legacy
-flat `packages/*` files and the intermediate `packages/<architecture>/*` layout
-are migrated into `repositories/<architecture>/packages/`.
+Buildmaster package files live under `repositories/<architecture>/packages/`.
+Architecture-independent `any` packages are replicated into each known
+architecture repository so every repository directory is self-contained. On
+startup, legacy flat `packages/*`, intermediate `packages/<architecture>/*`,
+and old `repositories/any/packages/*` files are migrated into the architecture
+repository package directories.
 
 Scheduler state is stored in a normalized SQLite database with WAL mode enabled.
 Each mutation commits a transaction containing only the changed rows, so

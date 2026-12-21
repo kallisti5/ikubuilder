@@ -245,10 +245,11 @@ State is persisted to `<data-dir>/state.db`, a normalized SQLite database in WAL
 mode. The in-memory `State` is compared with the last committed snapshot so each
 mutation writes only changed builders, jobs, runs and available packages in one
 transaction. Logs are append-only files per job; packages are stored in
-`<data-dir>/repositories/<architecture>/packages/` (with architecture-independent
-packages under `repositories/any/packages/`). Legacy flat package files and the
-intermediate `packages/<architecture>/` layout are migrated into the repository
-layout when the store is opened.
+`<data-dir>/repositories/<architecture>/packages/`, with architecture-independent
+`any` packages replicated into each known architecture repository. Legacy flat
+package files, the intermediate `packages/<architecture>/` layout, and old
+`repositories/any/packages/` directories are migrated into the architecture
+repository layout when the store is opened.
 
 ### Scheduling
 

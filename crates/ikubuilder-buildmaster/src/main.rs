@@ -157,6 +157,11 @@ async fn main() -> Result<()> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_attempts: args.max_attempts,
     };
+    for architecture in app_state.known_architectures().await {
+        app_state
+            .store
+            .ensure_architecture_repository(&architecture)?;
+    }
     for architecture in &configured_architectures {
         app_state
             .ensure_repository(architecture)

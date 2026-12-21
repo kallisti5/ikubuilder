@@ -759,9 +759,12 @@ pub fn complete(
 
     if success {
         for artifact in &job.spec.artifacts {
-            if let Err(promote_error) =
-                store.promote_staged_artifact(job_id, attempt, &artifact.hpkg_name)
-            {
+            if let Err(promote_error) = store.promote_staged_artifact(
+                job_id,
+                attempt,
+                &artifact.hpkg_name,
+                &job.spec.target_architecture,
+            ) {
                 success = false;
                 error = Some(format!(
                     "publishing artifact {}: {}",

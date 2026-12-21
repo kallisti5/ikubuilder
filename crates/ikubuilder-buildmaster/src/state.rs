@@ -244,7 +244,7 @@ impl Store {
         ] {
             fs::create_dir_all(directory).map_err(ikubuilder_core::Error::Io)?;
         }
-        migrate_legacy_packages(&data_dir, &repositories_dir)?;
+        migrate_legacy_packages(&data_dir, &repositories_dir, legacy_architecture)?;
 
         let db_path = data_dir.join(DATABASE_FILE);
         let conn = Connection::open(&db_path).db()?;
@@ -319,6 +319,37 @@ impl Store {
             .join("packages")
     }
 
+    /// Ensure an architecture repository packages directory exists and copy any
+    /// architecture-independent packages into it from sibling repositories.
+    pub fn ensure_architecture_repository(
+        &self,
+        architecture: &str,
+    ) -> ikubuilder_core::Result<PathBuf> {
+        let architecture = architecture_key(architecture);
+        if architecture == Arch::ANY {
+            return Err(ikubuilder_core::Error::msg(
+                "'any' is not an architecture repository",
+            ));
+        }
+        validate_architecture_component(&architecture)?;
+        let packages_dir = self.packages_dir_for(&architecture);
+        fs::create_dir_all(&packages_dir).map_err(ikubuilder_core::Error::Io)?;
+        for sibling in list_architecture_repositories(&self.repositories_dir)? {
+            if sibling == architecture {
+                continue;
+            }
+            copy_any_packages(&self.packages_dir_for(&sibling), &packages_dir)?;
+        }
+        let mut architectures = BTreeSet::new();
+        architectures.insert(architecture);
+        distribute_any_staging(&self.repositories_dir, &architectures)?;
+        Ok(packages_dir)
+    }
+
+    pub fn architecture_repositories(&self) -> ikubuilder_core::Result<Vec<String>> {
+        list_architecture_repositories(&self.repositories_dir)
+    }
+
     /// Scan the architecture package directories for revisioned package names
     /// grouped by package architecture.
     pub fn scan_available(&self) -> BTreeMap<String, BTreeSet<String>> {
@@ -331,10 +362,6 @@ impl Store {
             if !repository_dir.is_dir() {
                 continue;
             }
-            let architecture = architecture_key(&architecture_entry.file_name().to_string_lossy());
-            if validate_architecture_component(&architecture).is_err() {
-                continue;
-            }
             let Ok(entries) = fs::read_dir(repository_dir.join("packages")) else {
                 continue;
             };
@@ -344,17 +371,28 @@ impl Store {
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.ends_with(".hpkg") {
+                    let Some(architecture) = architecture_from_hpkg(&name) else {
+                        continue;
+                    };
+                    if validate_architecture_component(&architecture).is_err() {
+                        continue;
+                    }
                     if let Some(revisioned) = revisioned_name_from_hpkg(&name) {
                         available
-                            .entry(architecture.clone())
+                            .entry(architecture)
                             .or_default()
                             .insert(revisioned);
                     }
-                } else if let Some(revisioned) = name.strip_suffix(".DependencyInfo") {
-                    available
-                        .entry(architecture.clone())
-                        .or_default()
-                        .insert(revisioned.to_string());
+                } else if name.ends_with(".DependencyInfo") {
+                    if let Ok(info) = DependencyInfo::read(&entry.path()) {
+                        let architecture = architecture_key(&info.architecture);
+                        if validate_architecture_component(&architecture).is_ok() {
+                            available
+                                .entry(architecture)
+                                .or_default()
+                                .insert(info.revisioned_name());
+                        }
+                    }
                 }
             }
         }
@@ -362,15 +400,34 @@ impl Store {
     }
 
     pub fn artifact_path(&self, name: &str) -> ikubuilder_core::Result<PathBuf> {
-        validate_artifact_name(name)?;
-        let architecture = architecture_from_hpkg(name).ok_or_else(|| {
-            ikubuilder_core::Error::msg(format!(
-                "artifact '{}' has no package architecture suffix",
+        let architecture = artifact_package_architecture(name)?;
+        if architecture == Arch::ANY {
+            return Err(ikubuilder_core::Error::msg(format!(
+                "architecture-independent artifact '{}' must be resolved for a target architecture",
                 name
-            ))
-        })?;
-        validate_architecture_component(&architecture)?;
+            )));
+        }
         Ok(self.packages_dir_for(&architecture).join(name))
+    }
+
+    pub fn artifact_path_for(
+        &self,
+        name: &str,
+        target_architecture: &str,
+    ) -> ikubuilder_core::Result<PathBuf> {
+        let architecture = artifact_package_architecture(name)?;
+        if architecture == Arch::ANY {
+            let target_architecture = architecture_key(target_architecture);
+            if target_architecture == Arch::ANY {
+                return Err(ikubuilder_core::Error::msg(
+                    "cannot resolve an architecture-independent artifact for 'any'",
+                ));
+            }
+            validate_architecture_component(&target_architecture)?;
+            Ok(self.packages_dir_for(&target_architecture).join(name))
+        } else {
+            Ok(self.packages_dir_for(&architecture).join(name))
+        }
     }
 
     pub fn staged_artifact_path(
@@ -430,20 +487,51 @@ impl Store {
     }
 
     /// Move a validated staged artifact into the canonical package store.
+    /// Architecture-independent `any` artifacts are replicated into every
+    /// known architecture repository.
     pub fn promote_staged_artifact(
         &self,
         job_id: Uuid,
         attempt: u32,
         name: &str,
+        target_architecture: &str,
     ) -> ikubuilder_core::Result<PathBuf> {
         let source = self.staged_artifact_path(job_id, attempt, name)?;
-        let target = self.artifact_path(name)?;
         if !source.is_file() {
             return Err(ikubuilder_core::Error::msg(format!(
                 "staged artifact {} does not exist",
                 source.display()
             )));
         }
+        let architecture = artifact_package_architecture(name)?;
+        if architecture == Arch::ANY {
+            let target_architecture = architecture_key(target_architecture);
+            if target_architecture == Arch::ANY {
+                return Err(ikubuilder_core::Error::msg(
+                    "cannot promote an 'any' artifact into an 'any' repository",
+                ));
+            }
+            validate_architecture_component(&target_architecture)?;
+            self.ensure_architecture_repository(&target_architecture)?;
+            let mut architectures = self.architecture_repositories()?;
+            if !architectures.contains(&target_architecture) {
+                architectures.push(target_architecture.clone());
+                architectures.sort();
+            }
+            for architecture in &architectures {
+                let packages_dir = self.packages_dir_for(architecture);
+                fs::create_dir_all(&packages_dir).map_err(ikubuilder_core::Error::Io)?;
+                let target = packages_dir.join(name);
+                if target.exists() {
+                    fs::remove_file(&target).map_err(ikubuilder_core::Error::Io)?;
+                }
+                fs::copy(&source, &target).map_err(ikubuilder_core::Error::Io)?;
+            }
+            fs::remove_file(&source).map_err(ikubuilder_core::Error::Io)?;
+            return Ok(self.packages_dir_for(&target_architecture).join(name));
+        }
+
+        let target = self.artifact_path(name)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(ikubuilder_core::Error::Io)?;
         }
@@ -1457,53 +1545,127 @@ fn validate_architecture_component(architecture: &str) -> ikubuilder_core::Resul
     Ok(())
 }
 
-fn migrate_legacy_packages(
-    data_dir: &Path,
-    repositories_dir: &Path,
-) -> ikubuilder_core::Result<()> {
-    let legacy_packages = data_dir.join("packages");
-    if !legacy_packages.is_dir() {
-        return Ok(());
+fn artifact_package_architecture(name: &str) -> ikubuilder_core::Result<String> {
+    validate_artifact_name(name)?;
+    let architecture = architecture_from_hpkg(name).ok_or_else(|| {
+        ikubuilder_core::Error::msg(format!(
+            "artifact '{}' has no package architecture suffix",
+            name
+        ))
+    })?;
+    validate_architecture_component(&architecture)?;
+    Ok(architecture)
+}
+
+fn package_file_is_any(path: &Path, name: &str) -> bool {
+    if name.ends_with(".hpkg") {
+        return architecture_from_hpkg(name).as_deref() == Some(Arch::ANY);
     }
-    let entries = fs::read_dir(&legacy_packages).map_err(ikubuilder_core::Error::Io)?;
+    if name.ends_with(".DependencyInfo") {
+        return DependencyInfo::read(path)
+            .map(|info| architecture_key(&info.architecture) == Arch::ANY)
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn list_architecture_repositories(repositories_dir: &Path) -> ikubuilder_core::Result<Vec<String>> {
+    let Ok(entries) = fs::read_dir(repositories_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut architectures = BTreeSet::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let architecture = architecture_key(&entry.file_name().to_string_lossy());
+        if architecture == Arch::ANY || validate_architecture_component(&architecture).is_err() {
+            continue;
+        }
+        architectures.insert(architecture);
+    }
+    Ok(architectures.into_iter().collect())
+}
+
+fn copy_file_if_missing(source: &Path, target: &Path) -> ikubuilder_core::Result<bool> {
+    if target.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(ikubuilder_core::Error::Io)?;
+    }
+    fs::copy(source, target).map_err(ikubuilder_core::Error::Io)?;
+    Ok(true)
+}
+
+fn copy_any_packages(
+    source_packages: &Path,
+    target_packages: &Path,
+) -> ikubuilder_core::Result<()> {
+    let Ok(entries) = fs::read_dir(source_packages) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
-            migrate_legacy_package_file(&path, repositories_dir)?;
-        } else if path.is_dir() {
-            let Ok(files) = fs::read_dir(&path) else {
-                continue;
-            };
-            for file in files.flatten() {
-                let file_path = file.path();
-                if file_path.is_file() {
-                    migrate_legacy_package_file(&file_path, repositories_dir)?;
-                }
-            }
-            let _ = fs::remove_dir(&path);
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if package_file_is_any(&path, &name) {
+            copy_file_if_missing(&path, &target_packages.join(&name))?;
         }
     }
-    let _ = fs::remove_dir(&legacy_packages);
     Ok(())
 }
 
-fn migrate_legacy_package_file(
-    path: &Path,
+fn distribute_any_staging(
     repositories_dir: &Path,
+    architectures: &BTreeSet<String>,
 ) -> ikubuilder_core::Result<()> {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    if architectures.is_empty() {
         return Ok(());
-    };
-    let name = name.to_string();
+    }
+    let staging = repositories_dir.join(Arch::ANY).join("packages");
+    if !staging.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&staging).map_err(ikubuilder_core::Error::Io)?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !package_file_is_any(&path, &name) {
+            continue;
+        }
+        for architecture in architectures {
+            let packages_dir = repositories_dir.join(architecture).join("packages");
+            fs::create_dir_all(&packages_dir).map_err(ikubuilder_core::Error::Io)?;
+            copy_file_if_missing(&path, &packages_dir.join(&name))?;
+        }
+        fs::remove_file(&path).map_err(ikubuilder_core::Error::Io)?;
+    }
+    let _ = fs::remove_dir(&staging);
+    if let Some(any_dir) = staging.parent() {
+        let _ = fs::remove_dir(any_dir);
+    }
+    Ok(())
+}
+
+fn detect_legacy_package_architecture(
+    path: &Path,
+    name: &str,
+) -> ikubuilder_core::Result<Option<String>> {
     let architecture = if name.ends_with(".hpkg") {
-        match architecture_from_hpkg(&name) {
+        match architecture_from_hpkg(name) {
             Some(architecture) => architecture,
             None => {
                 tracing::warn!(
                     "leaving package with unparseable architecture at {}",
                     path.display()
                 );
-                return Ok(());
+                return Ok(None);
             }
         }
     } else if name.ends_with(".DependencyInfo") {
@@ -1515,34 +1677,169 @@ fn migrate_legacy_package_file(
                     path.display(),
                     error
                 );
-                return Ok(());
+                return Ok(None);
             }
         }
     } else {
-        return Ok(());
+        return Ok(None);
     };
     validate_architecture_component(&architecture)?;
-    let packages_dir = repositories_dir.join(&architecture).join("packages");
-    fs::create_dir_all(&packages_dir).map_err(ikubuilder_core::Error::Io)?;
-    let target = packages_dir.join(&name);
+    Ok(Some(architecture))
+}
+
+fn move_file_if_missing(source: &Path, target: &Path) -> ikubuilder_core::Result<bool> {
     if target.exists() {
         tracing::warn!(
             "leaving legacy package {} unmigrated because {} already exists",
-            path.display(),
+            source.display(),
             target.display()
         );
+        return Ok(false);
+    }
+    fs::rename(source, target).or_else(|_| {
+        fs::copy(source, target).map_err(ikubuilder_core::Error::Io)?;
+        fs::remove_file(source).map_err(ikubuilder_core::Error::Io)?;
+        Ok::<(), ikubuilder_core::Error>(())
+    })?;
+    Ok(true)
+}
+
+fn stage_any_file(path: &Path, repositories_dir: &Path) -> ikubuilder_core::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    let staging = repositories_dir.join(Arch::ANY).join("packages");
+    fs::create_dir_all(&staging).map_err(ikubuilder_core::Error::Io)?;
+    let target = staging.join(name);
+    if target.exists() {
+        fs::remove_file(path).map_err(ikubuilder_core::Error::Io)?;
         return Ok(());
     }
     fs::rename(path, &target).or_else(|_| {
         fs::copy(path, &target).map_err(ikubuilder_core::Error::Io)?;
         fs::remove_file(path).map_err(ikubuilder_core::Error::Io)?;
         Ok::<(), ikubuilder_core::Error>(())
-    })?;
-    tracing::info!(
-        "migrated legacy package {} to repositories/{}/packages/",
-        name,
-        architecture
-    );
+    })
+}
+
+fn migrate_legacy_packages(
+    data_dir: &Path,
+    repositories_dir: &Path,
+    default_architecture: Option<&str>,
+) -> ikubuilder_core::Result<()> {
+    let legacy_packages = data_dir.join("packages");
+    let staging_any = repositories_dir.join(Arch::ANY).join("packages");
+    let has_staging = staging_any.is_dir();
+    let mut legacy_files = Vec::new();
+    if legacy_packages.is_dir() {
+        for entry in fs::read_dir(&legacy_packages)
+            .map_err(ikubuilder_core::Error::Io)?
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_file() {
+                legacy_files.push(path);
+            } else if path.is_dir() {
+                if let Ok(files) = fs::read_dir(&path) {
+                    for file in files.flatten() {
+                        let file_path = file.path();
+                        if file_path.is_file() {
+                            legacy_files.push(file_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut normal_files: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut any_files: Vec<(PathBuf, String)> = Vec::new();
+    for path in legacy_files {
+        let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        let Some(architecture) = detect_legacy_package_architecture(&path, &name)? else {
+            continue;
+        };
+        if architecture == Arch::ANY {
+            any_files.push((path, name));
+        } else {
+            normal_files.push((path, name, architecture));
+        }
+    }
+
+    let mut architectures: BTreeSet<String> = list_architecture_repositories(repositories_dir)?
+        .into_iter()
+        .collect();
+    for (_, _, architecture) in &normal_files {
+        architectures.insert(architecture.clone());
+    }
+    if legacy_packages.exists() || has_staging {
+        if let Some(default) = default_architecture.map(architecture_key) {
+            if !default.is_empty()
+                && default != Arch::ANY
+                && validate_architecture_component(&default).is_ok()
+            {
+                architectures.insert(default);
+            }
+        }
+    }
+    for architecture in &architectures {
+        fs::create_dir_all(repositories_dir.join(architecture).join("packages"))
+            .map_err(ikubuilder_core::Error::Io)?;
+    }
+
+    for (path, name, architecture) in normal_files {
+        let target = repositories_dir
+            .join(&architecture)
+            .join("packages")
+            .join(&name);
+        if move_file_if_missing(&path, &target)? {
+            tracing::info!(
+                "migrated legacy package {} to repositories/{}/packages/",
+                name,
+                architecture
+            );
+        }
+    }
+
+    for (path, name) in any_files {
+        if architectures.is_empty() {
+            stage_any_file(&path, repositories_dir)?;
+            continue;
+        }
+        for architecture in &architectures {
+            let target = repositories_dir
+                .join(architecture)
+                .join("packages")
+                .join(&name);
+            copy_file_if_missing(&path, &target)?;
+        }
+        fs::remove_file(&path).map_err(ikubuilder_core::Error::Io)?;
+        tracing::info!(
+            "migrated legacy any package {} to {} architecture repositories",
+            name,
+            architectures.len()
+        );
+    }
+
+    distribute_any_staging(repositories_dir, &architectures)?;
+
+    if legacy_packages.is_dir() {
+        if let Ok(entries) = fs::read_dir(&legacy_packages) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir(&path);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&legacy_packages);
+    }
     Ok(())
 }
 
@@ -1574,7 +1871,6 @@ mod tests {
         let store = Store::open(&dir).expect("open test store");
         fs::create_dir_all(store.packages_dir_for("x86_64")).unwrap();
         fs::create_dir_all(store.packages_dir_for("riscv64")).unwrap();
-        fs::create_dir_all(store.packages_dir_for("any")).unwrap();
         fs::write(
             store
                 .packages_dir_for("x86_64")
@@ -1597,7 +1893,12 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            store.packages_dir_for("any").join("bar-1.0-1-any.hpkg"),
+            store.packages_dir_for("x86_64").join("bar-1.0-1-any.hpkg"),
+            b"hpkg",
+        )
+        .unwrap();
+        fs::write(
+            store.packages_dir_for("riscv64").join("bar-1.0-1-any.hpkg"),
             b"hpkg",
         )
         .unwrap();
@@ -1606,6 +1907,7 @@ mod tests {
         assert!(available["x86_64"].contains("foo-1.2-3"));
         assert!(available["x86_64"].contains("foo-1.2-4"));
         assert!(!available["x86_64"].contains("foo-1.2"));
+        assert!(!available["x86_64"].contains("bar-1.0-1"));
         assert!(available["riscv64"].contains("foo-1.2-4"));
         assert!(!available["riscv64"].contains("foo-1.2-3"));
         assert!(available["any"].contains("bar-1.0-1"));
@@ -1623,7 +1925,7 @@ mod tests {
             .store_staged_artifact(job_id, 1, name, b"hpkg")
             .expect("stage artifact");
         let target = store
-            .promote_staged_artifact(job_id, 1, name)
+            .promote_staged_artifact(job_id, 1, name, "riscv64")
             .expect("promote artifact");
         assert_eq!(target, store.packages_dir_for("riscv64").join(name));
         assert!(target.is_file());
@@ -1635,12 +1937,54 @@ mod tests {
     }
 
     #[test]
+    fn promotes_any_artifact_into_each_architecture_repository() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).expect("open test store");
+        store
+            .ensure_architecture_repository("x86_64")
+            .expect("ensure x86_64 repository");
+        store
+            .ensure_architecture_repository("riscv64")
+            .expect("ensure riscv64 repository");
+        let job_id = Uuid::new_v4();
+        let name = "bar-1.0-1-any.hpkg";
+        store
+            .store_staged_artifact(job_id, 1, name, b"hpkg")
+            .expect("stage any artifact");
+        let promoted = store
+            .promote_staged_artifact(job_id, 1, name, "x86_64")
+            .expect("promote any artifact");
+        assert_eq!(promoted, store.packages_dir_for("x86_64").join(name));
+        assert!(store.packages_dir_for("x86_64").join(name).is_file());
+        assert!(store.packages_dir_for("riscv64").join(name).is_file());
+        assert!(!store.repositories_dir.join("any").exists());
+        assert!(!store
+            .staged_artifact_path(job_id, 1, name)
+            .expect("staged path")
+            .exists());
+
+        store
+            .ensure_architecture_repository("arm64")
+            .expect("ensure arm64 repository");
+        assert!(store.packages_dir_for("arm64").join(name).is_file());
+
+        let available = store.scan_available();
+        assert!(available["any"].contains("bar-1.0-1"));
+        assert!(available
+            .get("x86_64")
+            .is_none_or(|names| !names.contains("bar-1.0-1")));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn migrates_legacy_flat_packages_into_repository_directories() {
         let dir = temp_dir();
         let packages_dir = dir.join("packages");
         fs::create_dir_all(&packages_dir).expect("create packages dir");
         fs::write(packages_dir.join("foo-1.2-3-x86_64.hpkg"), b"hpkg").unwrap();
         fs::write(packages_dir.join("bar-1.0-1-riscv64.hpkg"), b"hpkg").unwrap();
+        fs::write(packages_dir.join("portable-1.0-1-any.hpkg"), b"hpkg").unwrap();
         let info = DependencyInfo {
             name: "baz".to_string(),
             version: "2.0".to_string(),
@@ -1679,6 +2023,15 @@ mod tests {
             .packages_dir_for("riscv64")
             .join("baz-2.0-1.DependencyInfo")
             .is_file());
+        assert!(store
+            .packages_dir_for("x86_64")
+            .join("portable-1.0-1-any.hpkg")
+            .is_file());
+        assert!(store
+            .packages_dir_for("riscv64")
+            .join("portable-1.0-1-any.hpkg")
+            .is_file());
+        assert!(!dir.join("repositories/any").exists());
         assert_eq!(
             store
                 .artifact_path("foo-1.2-3-x86_64.hpkg")
@@ -1691,6 +2044,7 @@ mod tests {
         assert!(available["x86_64"].contains("foo-1.2-3"));
         assert!(available["riscv64"].contains("bar-1.0-1"));
         assert!(available["riscv64"].contains("baz-2.0-1"));
+        assert!(available["any"].contains("portable-1.0-1"));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1711,11 +2065,44 @@ mod tests {
             .join("repositories/riscv64/packages/foo-1.0-1-riscv64.hpkg")
             .is_file());
         assert!(dir
-            .join("repositories/any/packages/bar-1.0-1-any.hpkg")
+            .join("repositories/riscv64/packages/bar-1.0-1-any.hpkg")
             .is_file());
+        assert!(!dir.join("repositories/any").exists());
         let available = store.scan_available();
         assert!(available["riscv64"].contains("foo-1.0-1"));
         assert!(available["any"].contains("bar-1.0-1"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_old_any_repository_into_architecture_repositories() {
+        let dir = temp_dir();
+        {
+            let store = Store::open(&dir).expect("open test store");
+            store
+                .ensure_architecture_repository("x86_64")
+                .expect("ensure x86_64 repository");
+            store
+                .ensure_architecture_repository("riscv64")
+                .expect("ensure riscv64 repository");
+        }
+        let staging = dir.join("repositories/any/packages");
+        fs::create_dir_all(&staging).expect("create legacy any staging");
+        fs::write(staging.join("portable-1.0-1-any.hpkg"), b"hpkg").unwrap();
+
+        let store = Store::open(&dir).expect("reopen and migrate store");
+        assert!(!dir.join("repositories/any").exists());
+        assert!(store
+            .packages_dir_for("x86_64")
+            .join("portable-1.0-1-any.hpkg")
+            .is_file());
+        assert!(store
+            .packages_dir_for("riscv64")
+            .join("portable-1.0-1-any.hpkg")
+            .is_file());
+        let available = store.scan_available();
+        assert!(available["any"].contains("portable-1.0-1"));
 
         let _ = fs::remove_dir_all(dir);
     }
