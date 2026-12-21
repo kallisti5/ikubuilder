@@ -282,6 +282,15 @@ impl Repository {
         }
     }
 
+    /// Whether a port name or port ID resolves to the active buildable version
+    /// for this repository's target architecture.
+    pub fn is_active_port_target(&self, target: &str) -> bool {
+        if let Some(entry) = self.entries.get(target) {
+            return self.active_version(&entry.name).as_deref() == Some(entry.version.as_str());
+        }
+        self.active_version(target).is_some()
+    }
+
     /// The highest version of `name` that is buildable on the target
     /// architecture.
     pub fn active_version(&self, name: &str) -> Option<String> {
@@ -1118,6 +1127,36 @@ mod tests {
         assert!(available.contains("portable-1.0-1-any.hpkg"));
         assert!(!available.contains("riscv_only-1.0-1"));
         assert!(!available.contains("riscv_only-1.0-1-riscv64.hpkg"));
+    }
+
+    #[test]
+    fn active_port_targets_track_active_versions() {
+        let tree = PathBuf::from("/tmp/ikubuilder-repository-test-tree");
+        let repository = test_repository(
+            vec![
+                entry(&tree, "dev-libs", "foo", "1.0"),
+                entry(&tree, "dev-libs", "foo", "2.0"),
+                entry(&tree, "dev-libs", "bar", "1.0"),
+            ],
+            BTreeMap::from([
+                (
+                    "foo".to_string(),
+                    vec!["1.0".to_string(), "2.0".to_string()],
+                ),
+                ("bar".to_string(), vec!["1.0".to_string()]),
+            ]),
+            BTreeMap::from([
+                ("foo".to_string(), Some("2.0".to_string())),
+                ("bar".to_string(), None),
+            ]),
+        );
+
+        assert!(!repository.is_active_port_target("foo-1.0"));
+        assert!(repository.is_active_port_target("foo-2.0"));
+        assert!(repository.is_active_port_target("foo"));
+        assert!(!repository.is_active_port_target("bar-1.0"));
+        assert!(!repository.is_active_port_target("bar"));
+        assert!(!repository.is_active_port_target("missing"));
     }
 
     #[test]

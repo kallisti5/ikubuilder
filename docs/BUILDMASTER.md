@@ -158,18 +158,26 @@ curl -s -X POST https://build.example.com/api/v1/enqueue \
 
 `mode: "changed"` runs `git diff-tree` in the ports tree and maps changed files
 to ports (recipes, patches, additional files). The baseline is either the
-`revision` field in the request or the server's `processed_revision`, which is
-updated when a changed run completes successfully. If a changed target is
-skipped because that port already has a queued or building job, the baseline is
-left unchanged so the next changed enqueue replans the target. With no
-baseline it behaves like `everything`.
+`revision` field in the request or the selected architecture's per-architecture
+processed revision. A changed run records the architectures it planned and
+advances only those baselines when all jobs in the run complete successfully.
+If a changed target is skipped because that port already has a queued or
+building job, the run's baseline is left unchanged so the next changed enqueue
+replans the target. With no baseline for an architecture, changed mode behaves
+like `everything` for that architecture.
 
 The server also runs this automatically every `--sync-interval` seconds
 (default 900): it performs `git pull --ff-only`, rescans the ports tree and
-recipe/version caches, records the new HEAD, and enqueues changed ports. On a
-fresh state database the first sync records the current HEAD as the baseline
-without enqueueing every port; use `--everything-on-start` for an initial full
-build.
+recipe/version caches, records the new HEAD, and enqueues changed ports. Each
+known architecture's baseline is compared independently. On a fresh state
+database the first sync records the current HEAD as the baseline for every
+known architecture without enqueueing every port; use `--everything-on-start`
+for an initial full build. Architectures added later are initialized at the
+current HEAD when first observed.
+
+For `mode: "ports"`, a requested port that is not buildable on one selected
+architecture is reported in `skipped` for that architecture while supported
+ports and architectures continue to be planned.
 
 `mode: "repository"` currently records a repository-update request in the status
 but does not rebuild the published repository yet.
@@ -190,6 +198,8 @@ Every enqueue creates a `BuildRun`; its jobs are visible in the dashboard and
   independent `any` packages satisfy every architecture.
 * Each architecture has its own active port set and dependency plan; enqueue
   requests without an `architectures` list plan for every known architecture.
+  Ports that are not buildable on a selected architecture are skipped for that
+  architecture rather than failing the whole request.
 * A job is claimed by a builder whose `target_architecture` matches the job.
   If a known architecture has no healthy matching builder, its ready jobs stay
   queued until one registers or recovers.

@@ -1,6 +1,6 @@
 //! Scheduling: turning a build plan into jobs and driving their lifecycle.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
@@ -153,11 +153,13 @@ pub fn apply_plans(
     let run_id = Uuid::new_v4();
     let mut skipped = Vec::new();
     let mut job_ids = Vec::new();
+    let mut run_architectures = Vec::new();
     let mut deferred_changed_revision = false;
 
     for planned in plans {
         let repository = planned.repository;
         let target_architecture = repository.platform.target_architecture.to_string();
+        run_architectures.push(target_architecture.clone());
         let tree = &repository.config.tree_path;
         for item in planned.plan {
             if state.jobs.values().any(|job| {
@@ -296,6 +298,7 @@ pub fn apply_plans(
         sequence,
         finished_at: None,
         revision: run_revision.clone(),
+        architectures: run_architectures.clone(),
         job_ids: job_ids.clone(),
     };
     // A changed run with no jobs has nothing to wait for; its revision can be
@@ -303,7 +306,9 @@ pub fn apply_plans(
     if request.mode == EnqueueMode::Changed && job_ids.is_empty() {
         run.finished_at = Some(now);
         if let Some(revision) = run_revision {
-            state.processed_revision = Some(revision);
+            for architecture in &run_architectures {
+                state.set_processed_revision(architecture, revision.clone());
+            }
         }
     }
     state.runs.insert(run_id, run);
@@ -876,21 +881,33 @@ fn finish_runs(state: &mut State, now: u64) {
         }
     }
 
-    // Pick the newest successful changed run rather than iterating old runs
-    // in UUID order. Older completed runs must never overwrite a revision that
-    // was already processed by a newer run.
-    let latest = state
-        .runs
-        .values()
-        .filter(|run| {
-            run.mode == EnqueueMode::Changed
-                && run.finished_at.is_some()
-                && run.job_ids.iter().all(|id| succeeded.contains(id))
-        })
-        .max_by_key(|run| (run.sequence, run.created_at, run.id));
+    // Pick the newest successful changed run for each architecture rather
+    // than iterating old runs in UUID order. Older completed runs must never
+    // overwrite a revision that was already processed for that architecture.
+    let mut latest: BTreeMap<String, ((u64, u64, Uuid), String)> = BTreeMap::new();
+    for run in state.runs.values() {
+        if run.mode != EnqueueMode::Changed
+            || run.finished_at.is_none()
+            || !run.job_ids.iter().all(|id| succeeded.contains(id))
+        {
+            continue;
+        }
+        let Some(revision) = run.revision.as_ref() else {
+            continue;
+        };
+        let key = (run.sequence, run.created_at, run.id);
+        for architecture in &run.architectures {
+            let newer = latest
+                .get(architecture)
+                .is_none_or(|(existing_key, _)| key > *existing_key);
+            if newer {
+                latest.insert(architecture.clone(), (key, revision.clone()));
+            }
+        }
+    }
 
-    if let Some(revision) = latest.and_then(|run| run.revision.as_ref()) {
-        state.processed_revision = Some(revision.clone());
+    for (architecture, (_, revision)) in latest {
+        state.set_processed_revision(&architecture, revision);
     }
 }
 
@@ -1140,7 +1157,7 @@ mod tests {
         let run = &state.runs[&response.run_id];
         assert_eq!(run.revision, None);
         assert_eq!(run.finished_at, Some(10));
-        assert_eq!(state.processed_revision, None);
+        assert_eq!(state.processed_revision_for("x86_64"), None);
 
         // Other jobs from the same changed run may finish, but the deferred
         // run still must not advance the baseline.
@@ -1163,7 +1180,7 @@ mod tests {
         state.jobs.get_mut(&bar_job_id).unwrap().state = JobState::Succeeded;
         finish_runs(&mut state, 12);
         assert!(state.runs[&run_id].finished_at.is_some());
-        assert_eq!(state.processed_revision, None);
+        assert_eq!(state.processed_revision_for("x86_64"), None);
 
         // Once the old job is terminal, a retry can plan the new revision and
         // advance the baseline after success.
@@ -1186,7 +1203,10 @@ mod tests {
         let foo_job_id = state.runs[&retry_run_id].job_ids[0];
         state.jobs.get_mut(&foo_job_id).unwrap().state = JobState::Succeeded;
         finish_runs(&mut state, 14);
-        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("new-rev")
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1386,6 +1406,110 @@ mod tests {
     }
 
     #[test]
+    fn changed_runs_record_architectures_and_advance_only_selected_baselines() {
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-changed-architectures-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let store = Store::open(dir.join("data")).expect("open store");
+        let x86_repository = test_repository_for(&dir, "x86_64");
+        let riscv_repository = test_repository_for(&dir, "riscv64");
+        let mut state = State {
+            ports_tree_head: "rev-one".to_string(),
+            ..State::default()
+        };
+        let request = EnqueueRequest {
+            mode: EnqueueMode::Changed,
+            ports: Vec::new(),
+            architectures: Vec::new(),
+            revision: None,
+            force: false,
+        };
+
+        let response = apply_plans(
+            &mut state,
+            &store,
+            vec![PlannedArchitecture {
+                repository: &x86_repository,
+                plan: Vec::new(),
+            }],
+            &request,
+            10,
+        )
+        .expect("apply selected changed plan");
+        let run = &state.runs[&response.run_id];
+        assert_eq!(run.revision.as_deref(), Some("rev-one"));
+        assert_eq!(run.architectures, vec!["x86_64".to_string()]);
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("rev-one")
+        );
+        assert_eq!(state.processed_revision_for("riscv64"), None);
+
+        state.ports_tree_head = "rev-two".to_string();
+        let response = apply_plans(
+            &mut state,
+            &store,
+            vec![
+                PlannedArchitecture {
+                    repository: &x86_repository,
+                    plan: Vec::new(),
+                },
+                PlannedArchitecture {
+                    repository: &riscv_repository,
+                    plan: Vec::new(),
+                },
+            ],
+            &request,
+            11,
+        )
+        .expect("apply all-architecture changed plan");
+        assert_eq!(
+            state.runs[&response.run_id].architectures,
+            vec!["x86_64".to_string(), "riscv64".to_string()]
+        );
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("rev-two")
+        );
+        assert_eq!(
+            state.processed_revision_for("riscv64").map(String::as_str),
+            Some("rev-two")
+        );
+
+        state.ports_tree_head = "rev-three".to_string();
+        let response = apply_plans(
+            &mut state,
+            &store,
+            vec![PlannedArchitecture {
+                repository: &x86_repository,
+                plan: vec![plan_item("baz", "1.0", 1, "baz-1.0-1")],
+            }],
+            &request,
+            12,
+        )
+        .expect("apply selected changed job");
+        let job_id = state.runs[&response.run_id].job_ids[0];
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("rev-two")
+        );
+        state.jobs.get_mut(&job_id).unwrap().state = JobState::Succeeded;
+        finish_runs(&mut state, 13);
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("rev-three")
+        );
+        assert_eq!(
+            state.processed_revision_for("riscv64").map(String::as_str),
+            Some("rev-two")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn changed_revision_advances_only_after_success() {
         let mut state = State::default();
         let job = make_job("foo", JobState::Succeeded, &[], &["foo-1.0"]);
@@ -1399,12 +1523,16 @@ mod tests {
             sequence: 1,
             finished_at: None,
             revision: Some("abc123".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![job_id],
         };
         state.runs.insert(run.id, run);
 
         finish_runs(&mut state, 1);
-        assert_eq!(state.processed_revision.as_deref(), Some("abc123"));
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("abc123")
+        );
     }
 
     #[test]
@@ -1421,12 +1549,13 @@ mod tests {
             sequence: 1,
             finished_at: None,
             revision: Some("def456".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![job_id],
         };
         state.runs.insert(run.id, run);
 
         finish_runs(&mut state, 1);
-        assert_eq!(state.processed_revision, None);
+        assert_eq!(state.processed_revision_for("x86_64"), None);
     }
 
     #[test]
@@ -1447,6 +1576,7 @@ mod tests {
             sequence: 1,
             finished_at: Some(1),
             revision: Some("old-rev".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![old_job_id],
         };
         let new_run = BuildRun {
@@ -1456,17 +1586,24 @@ mod tests {
             sequence: 2,
             finished_at: Some(2),
             revision: Some("new-rev".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![new_job_id],
         };
         state.runs.insert(old_run.id, old_run);
         state.runs.insert(new_run.id, new_run);
 
         finish_runs(&mut state, 3);
-        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("new-rev")
+        );
 
         // A later completion of an older run must not move the baseline back.
         finish_runs(&mut state, 4);
-        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("new-rev")
+        );
     }
 
     #[test]
@@ -1485,8 +1622,9 @@ mod tests {
             mode: EnqueueMode::Changed,
             created_at: 0,
             sequence: 1,
-            finished_at: None,
+            finished_at: Some(1),
             revision: Some("old-rev".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![old_job_id],
         };
         let new_run = BuildRun {
@@ -1496,14 +1634,62 @@ mod tests {
             sequence: 2,
             finished_at: Some(2),
             revision: Some("new-rev".to_string()),
+            architectures: vec!["x86_64".to_string()],
             job_ids: vec![new_job_id],
         };
         state.runs.insert(old_run.id, old_run);
         state.runs.insert(new_run.id, new_run);
-        state.processed_revision = Some("new-rev".to_string());
+        state.set_processed_revision("x86_64", "new-rev");
 
         finish_runs(&mut state, 3);
-        assert_eq!(state.processed_revision.as_deref(), Some("new-rev"));
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("new-rev")
+        );
+    }
+
+    #[test]
+    fn changed_revisions_are_tracked_per_architecture() {
+        let mut state = State::default();
+        let x86_job = make_job_for_arch("foo", "x86_64", JobState::Succeeded, &[], &["foo-1.0"]);
+        let riscv_job = make_job_for_arch("foo", "riscv64", JobState::Succeeded, &[], &["foo-1.0"]);
+        let x86_job_id = x86_job.id;
+        let riscv_job_id = riscv_job.id;
+        state.jobs.insert(x86_job_id, x86_job);
+        state.jobs.insert(riscv_job_id, riscv_job);
+
+        let x86_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 0,
+            sequence: 1,
+            finished_at: None,
+            revision: Some("x86-rev".to_string()),
+            architectures: vec!["x86_64".to_string()],
+            job_ids: vec![x86_job_id],
+        };
+        let riscv_run = BuildRun {
+            id: Uuid::new_v4(),
+            mode: EnqueueMode::Changed,
+            created_at: 1,
+            sequence: 2,
+            finished_at: None,
+            revision: Some("riscv-rev".to_string()),
+            architectures: vec!["riscv64".to_string()],
+            job_ids: vec![riscv_job_id],
+        };
+        state.runs.insert(x86_run.id, x86_run);
+        state.runs.insert(riscv_run.id, riscv_run);
+
+        finish_runs(&mut state, 3);
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("x86-rev")
+        );
+        assert_eq!(
+            state.processed_revision_for("riscv64").map(String::as_str),
+            Some("riscv-rev")
+        );
     }
 
     fn write_test_hpkg(

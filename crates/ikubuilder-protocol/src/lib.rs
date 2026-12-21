@@ -368,5 +368,8 @@ pub struct BuildRun {
     pub sequence: u64,
     pub finished_at: Option<u64>,
     pub revision: Option<String>,
+    /// Target architectures planned by this run.
+    #[serde(default)]
+    pub architectures: Vec<String>,
     pub job_ids: Vec<Uuid>,
 }

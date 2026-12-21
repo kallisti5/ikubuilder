@@ -229,7 +229,8 @@ State {
     jobs:      id -> BuildJob,
     runs:      id -> BuildRun,
     available: architecture -> set of versioned package names,
-    processed_revision, build_status, ...
+    processed_revisions: architecture -> git revision,
+    build_status, ...
 }
 ```
 

@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DATABASE_FILE: &str = "state.db";
 
 fn architecture_key(architecture: &str) -> String {
@@ -40,7 +40,8 @@ pub struct State {
     pub build_status: String,
     pub ports_tree_head: String,
     pub ports_tree_origin: String,
-    pub processed_revision: Option<String>,
+    /// Last processed ports-tree revision for changed builds, per architecture.
+    pub processed_revisions: BTreeMap<String, String>,
     pub builders: BTreeMap<Uuid, BuilderInfo>,
     pub jobs: BTreeMap<Uuid, BuildJob>,
     pub runs: BTreeMap<Uuid, BuildRun>,
@@ -57,7 +58,7 @@ impl std::default::Default for State {
             build_status: "idle".to_string(),
             ports_tree_head: String::new(),
             ports_tree_origin: String::new(),
-            processed_revision: None,
+            processed_revisions: BTreeMap::new(),
             builders: BTreeMap::new(),
             jobs: BTreeMap::new(),
             runs: BTreeMap::new(),
@@ -67,6 +68,19 @@ impl std::default::Default for State {
 }
 
 impl State {
+    pub fn processed_revision_for(&self, architecture: &str) -> Option<&String> {
+        self.processed_revisions
+            .get(&architecture_key(architecture))
+    }
+
+    pub fn set_processed_revision(&mut self, architecture: &str, revision: impl Into<String>) {
+        if architecture.is_empty() {
+            return;
+        }
+        self.processed_revisions
+            .insert(architecture_key(architecture), revision.into());
+    }
+
     pub fn is_available(&self, architecture: &str, package: &str) -> bool {
         let architecture = architecture_key(architecture);
         self.available
@@ -568,7 +582,8 @@ fn initialize_schema(
             created_at INTEGER NOT NULL,
             sequence INTEGER NOT NULL,
             finished_at INTEGER,
-            revision TEXT
+            revision TEXT,
+            architectures TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS run_jobs (
@@ -584,6 +599,11 @@ fn initialize_schema(
             architecture TEXT NOT NULL,
             name TEXT NOT NULL,
             PRIMARY KEY (architecture, name)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS processed_revisions (
+            architecture TEXT PRIMARY KEY NOT NULL,
+            revision TEXT NOT NULL
         ) WITHOUT ROWID;
         ",
     )
@@ -624,43 +644,77 @@ fn initialize_schema(
         )
         .db()?;
     }
+    if !table_has_column(&tx, "runs", "architectures")? {
+        tx.execute(
+            "ALTER TABLE runs ADD COLUMN architectures TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .db()?;
+    }
+    if version == 1 || version == 2 {
+        if let Some(revision) = tx
+            .query_row(
+                "SELECT processed_revision FROM server_state WHERE id = 1",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .db()?
+            .flatten()
+        {
+            let legacy = architecture_key(legacy_architecture.unwrap_or(""));
+            tx.execute(
+                "INSERT OR IGNORE INTO processed_revisions (architecture, revision) \
+                 VALUES (?1, ?2)",
+                params![legacy, revision],
+            )
+            .db()?;
+        }
+        tx.execute("UPDATE server_state SET processed_revision = NULL", [])
+            .db()?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .db()?;
     tx.commit().db()?;
     Ok(())
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> ikubuilder_core::Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        let name: String = row.get(1).db()?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn load_state_from_conn(conn: &Connection) -> ikubuilder_core::Result<State> {
-    let meta: Option<(i64, String, String, String, Option<String>)> = conn
+    let meta: Option<(i64, String, String, String)> = conn
         .query_row(
-            "SELECT started_at, build_status, ports_tree_head, ports_tree_origin, \
-             processed_revision FROM server_state WHERE id = 1",
+            "SELECT started_at, build_status, ports_tree_head, ports_tree_origin \
+             FROM server_state WHERE id = 1",
             [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .db()?;
 
     let mut state = match meta {
-        Some((started_at, build_status, head, origin, processed_revision)) => State {
+        Some((started_at, build_status, head, origin)) => State {
             started_at: started_at as u64,
             build_status,
             ports_tree_head: head,
             ports_tree_origin: origin,
-            processed_revision,
             ..State::default()
         },
         None => State::default(),
     };
 
+    state.processed_revisions = load_processed_revisions(conn)?;
     state.builders = load_builders(conn)?;
     state.jobs = load_jobs(conn)?;
     state.runs = load_runs(conn)?;
@@ -884,13 +938,17 @@ fn load_runs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildR
 
     let mut runs = BTreeMap::new();
     let mut stmt = conn
-        .prepare("SELECT id, mode, created_at, sequence, finished_at, revision FROM runs")
+        .prepare(
+            "SELECT id, mode, created_at, sequence, finished_at, revision, architectures \
+             FROM runs",
+        )
         .db()?;
     let mut rows = stmt.query([]).db()?;
     while let Some(row) = rows.next().db()? {
         let id_text: String = row.get(0).db()?;
         let id = parse_uuid(&id_text, "run id")?;
         let mode_text: String = row.get(1).db()?;
+        let architectures: String = row.get(6).db()?;
         let run = BuildRun {
             id,
             mode: enum_from_db(&mode_text, "run mode")?,
@@ -898,11 +956,26 @@ fn load_runs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildR
             sequence: row.get::<_, i64>(3).db()? as u64,
             finished_at: row.get::<_, Option<i64>>(4).db()?.map(|v| v as u64),
             revision: row.get(5).db()?,
+            architectures: serde_json::from_str(&architectures)?,
             job_ids: run_jobs.remove(&id).unwrap_or_default(),
         };
         runs.insert(id, run);
     }
     Ok(runs)
+}
+
+fn load_processed_revisions(
+    conn: &Connection,
+) -> ikubuilder_core::Result<BTreeMap<String, String>> {
+    let mut revisions = BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT architecture, revision FROM processed_revisions")
+        .db()?;
+    let mut rows = stmt.query([]).db()?;
+    while let Some(row) = rows.next().db()? {
+        revisions.insert(row.get(0).db()?, row.get(1).db()?);
+    }
+    Ok(revisions)
 }
 
 fn load_available(
@@ -931,6 +1004,8 @@ struct Delta {
     runs_remove: Vec<Uuid>,
     available_added: Vec<(String, String)>,
     available_removed: Vec<(String, String)>,
+    processed_revisions_upsert: Vec<(String, String)>,
+    processed_revisions_remove: Vec<String>,
 }
 
 fn compute_delta(old: &State, new: &State) -> Delta {
@@ -985,6 +1060,18 @@ fn compute_delta(old: &State, new: &State) -> Delta {
             }
         }
     }
+    for (architecture, revision) in &new.processed_revisions {
+        if old.processed_revisions.get(architecture) != Some(revision) {
+            delta
+                .processed_revisions_upsert
+                .push((architecture.clone(), revision.clone()));
+        }
+    }
+    for architecture in old.processed_revisions.keys() {
+        if !new.processed_revisions.contains_key(architecture) {
+            delta.processed_revisions_remove.push(architecture.clone());
+        }
+    }
     delta
 }
 
@@ -993,7 +1080,6 @@ fn apply_delta(old: &mut State, delta: Delta, new: &State) {
     old.build_status = new.build_status.clone();
     old.ports_tree_head = new.ports_tree_head.clone();
     old.ports_tree_origin = new.ports_tree_origin.clone();
-    old.processed_revision = new.processed_revision.clone();
 
     for builder in delta.builders_upsert {
         old.builders.insert(builder.id, builder);
@@ -1028,6 +1114,12 @@ fn apply_delta(old: &mut State, delta: Delta, new: &State) {
             old.available.remove(&architecture);
         }
     }
+    for (architecture, revision) in delta.processed_revisions_upsert {
+        old.processed_revisions.insert(architecture, revision);
+    }
+    for architecture in delta.processed_revisions_remove {
+        old.processed_revisions.remove(&architecture);
+    }
 }
 
 fn write_delta(conn: &mut Connection, delta: &Delta, state: &State) -> ikubuilder_core::Result<()> {
@@ -1037,17 +1129,15 @@ fn write_delta(conn: &mut Connection, delta: &Delta, state: &State) -> ikubuilde
 
     tx.execute(
         "INSERT INTO server_state (id, started_at, build_status, ports_tree_head, \
-         ports_tree_origin, processed_revision) VALUES (1, ?1, ?2, ?3, ?4, ?5) \
+         ports_tree_origin) VALUES (1, ?1, ?2, ?3, ?4) \
          ON CONFLICT(id) DO UPDATE SET started_at = excluded.started_at, \
          build_status = excluded.build_status, ports_tree_head = excluded.ports_tree_head, \
-         ports_tree_origin = excluded.ports_tree_origin, \
-         processed_revision = excluded.processed_revision",
+         ports_tree_origin = excluded.ports_tree_origin",
         params![
             state.started_at as i64,
             state.build_status,
             state.ports_tree_head,
             state.ports_tree_origin,
-            state.processed_revision,
         ],
     )
     .db()?;
@@ -1093,6 +1183,25 @@ fn write_delta(conn: &mut Connection, delta: &Delta, state: &State) -> ikubuilde
             .db()?;
         for (architecture, name) in &delta.available_removed {
             delete.execute(params![architecture, name]).db()?;
+        }
+    }
+    {
+        let mut upsert = tx
+            .prepare_cached(
+                "INSERT INTO processed_revisions (architecture, revision) VALUES (?1, ?2) \
+                 ON CONFLICT(architecture) DO UPDATE SET revision = excluded.revision",
+            )
+            .db()?;
+        for (architecture, revision) in &delta.processed_revisions_upsert {
+            upsert.execute(params![architecture, revision]).db()?;
+        }
+    }
+    {
+        let mut delete = tx
+            .prepare_cached("DELETE FROM processed_revisions WHERE architecture = ?1")
+            .db()?;
+        for architecture in &delta.processed_revisions_remove {
+            delete.execute(params![architecture]).db()?;
         }
     }
 
@@ -1278,12 +1387,14 @@ fn upsert_run(conn: &Connection, run: &BuildRun) -> ikubuilder_core::Result<()> 
         .execute(params![run_id])
         .db()?;
     let mode = enum_to_db(&run.mode)?;
+    let architectures = serde_json::to_string(&run.architectures)?;
     conn.prepare_cached(
-        "INSERT INTO runs (id, mode, created_at, sequence, finished_at, revision) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+        "INSERT INTO runs (id, mode, created_at, sequence, finished_at, revision, architectures) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT(id) DO UPDATE SET mode = excluded.mode, \
          created_at = excluded.created_at, sequence = excluded.sequence, \
-         finished_at = excluded.finished_at, revision = excluded.revision",
+         finished_at = excluded.finished_at, revision = excluded.revision, \
+         architectures = excluded.architectures",
     )
     .db()?
     .execute(params![
@@ -1293,6 +1404,7 @@ fn upsert_run(conn: &Connection, run: &BuildRun) -> ikubuilder_core::Result<()> 
         run.sequence as i64,
         run.finished_at.map(|v| v as i64),
         run.revision,
+        architectures,
     ])
     .db()?;
 
@@ -1415,6 +1527,7 @@ mod tests {
             sequence: 2,
             finished_at: Some(30),
             revision: Some("cafebabe".to_string()),
+            architectures: vec!["x86_64".to_string(), "riscv64".to_string()],
             job_ids: vec![job_id],
         };
         let mut state = State {
@@ -1422,7 +1535,7 @@ mod tests {
             build_status: "building".to_string(),
             ports_tree_head: "head".to_string(),
             ports_tree_origin: "origin".to_string(),
-            processed_revision: Some("rev".to_string()),
+            processed_revisions: BTreeMap::from([("x86_64".to_string(), "rev".to_string())]),
             builders: BTreeMap::new(),
             jobs: BTreeMap::new(),
             runs: BTreeMap::new(),
@@ -1477,6 +1590,55 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v2_processed_revision_to_default_architecture() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).expect("create state dir");
+        {
+            let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open v2 db");
+            conn.execute_batch(
+                "
+                PRAGMA user_version = 2;
+                CREATE TABLE server_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    started_at INTEGER NOT NULL,
+                    build_status TEXT NOT NULL,
+                    ports_tree_head TEXT NOT NULL,
+                    ports_tree_origin TEXT NOT NULL,
+                    processed_revision TEXT
+                );
+                INSERT INTO server_state
+                    (id, started_at, build_status, ports_tree_head, ports_tree_origin, processed_revision)
+                    VALUES (1, 1, 'idle', 'head', 'origin', 'rev');
+                CREATE TABLE available (
+                    architecture TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    PRIMARY KEY (architecture, name)
+                ) WITHOUT ROWID;
+                INSERT INTO available (architecture, name) VALUES ('x86_64', 'foo-1.0-1');
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    mode TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    revision TEXT
+                );
+                ",
+            )
+            .expect("create v2 schema");
+        }
+        let store = Store::open_with_architecture(&dir, Some("x86_64")).expect("migrate store");
+        let state = store.load().expect("load migrated state");
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some("rev")
+        );
+        assert_eq!(state.processed_revision_for("riscv64"), None);
+        assert!(state.is_available("x86_64", "foo-1.0-1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn incremental_updates_and_deletes_are_persisted() {
         let dir = temp_dir();
         let mut state = sample_state();
@@ -1495,7 +1657,7 @@ mod tests {
                 .insert("foo-1.2-3".to_string());
             state.builders.get_mut(&builder_id).unwrap().state = BuilderState::Online;
             state.builders.get_mut(&builder_id).unwrap().current_job = None;
-            state.processed_revision = None;
+            state.processed_revisions.remove("x86_64");
             store.save(&state).expect("save updated state");
         }
         {
@@ -1506,6 +1668,7 @@ mod tests {
             loaded.builders.clear();
             loaded.runs.clear();
             loaded.available.clear();
+            loaded.processed_revisions.clear();
             store.save(&loaded).expect("save deletions");
         }
         {
@@ -1515,7 +1678,7 @@ mod tests {
             assert!(loaded.builders.is_empty());
             assert!(loaded.runs.is_empty());
             assert!(loaded.available.is_empty());
-            assert_eq!(loaded.processed_revision, None);
+            assert!(loaded.processed_revisions.is_empty());
         }
         let _ = fs::remove_dir_all(dir);
     }

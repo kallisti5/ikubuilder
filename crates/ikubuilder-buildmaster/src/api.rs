@@ -18,8 +18,8 @@ use ikubuilder_core::repository::Repository;
 use ikubuilder_core::util;
 use ikubuilder_protocol::{
     ApiError, ArtifactMeta, BuilderInfo, BuilderRegistration, ClaimRequest, ClaimResponse,
-    EnqueueRequest, EnqueueResponse, Heartbeat, HeartbeatResponse, JobCompletion, LogChunk,
-    ServerStatus, SystemPackagesResponse,
+    EnqueueMode, EnqueueRequest, EnqueueResponse, Heartbeat, HeartbeatResponse, JobCompletion,
+    LogChunk, ServerStatus, SkippedPort, SystemPackagesResponse,
 };
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -639,7 +639,7 @@ fn no_matching_ports_response(architecture: Option<String>) -> EnqueueResponse {
     EnqueueResponse {
         run_id: Uuid::new_v4(),
         jobs: 0,
-        skipped: vec![ikubuilder_protocol::SkippedPort {
+        skipped: vec![SkippedPort {
             port: "<none>".to_string(),
             architecture,
             reason: "no matching ports to build".to_string(),
@@ -651,7 +651,7 @@ pub(crate) async fn enqueue_request(
     app: &AppState,
     request: EnqueueRequest,
 ) -> Result<EnqueueResponse, ApiFailure> {
-    if request.mode == ikubuilder_protocol::EnqueueMode::Repository {
+    if request.mode == EnqueueMode::Repository {
         let mut state = app.state.write().await;
         state.build_status = "repository update requested".to_string();
         app.store.save(&state)?;
@@ -663,22 +663,48 @@ pub(crate) async fn enqueue_request(
     }
 
     let architectures = resolve_selected_architectures(app, &request.architectures).await?;
-    let processed = app.state.read().await.processed_revision.clone();
+    let processed_revisions = app.state.read().await.processed_revisions.clone();
     let mut planned = Vec::new();
+    let mut skipped = Vec::new();
     for architecture in &architectures {
         let repository = app.repository_for(architecture).await?;
         let targets_repository = repository.clone();
         let request_for_targets = request.clone();
-        let processed_for_targets = processed.clone();
-        let targets = tokio::task::spawn_blocking(move || {
-            scheduler::compute_targets(
+        let processed_for_targets = processed_revisions.get(architecture).cloned();
+        let (targets, unsupported) = tokio::task::spawn_blocking(move || {
+            let targets = scheduler::compute_targets(
                 &targets_repository,
                 &request_for_targets,
                 processed_for_targets.as_deref(),
-            )
+            )?;
+            if request_for_targets.mode != EnqueueMode::Ports {
+                return Ok::<_, ikubuilder_core::Error>((targets, Vec::new()));
+            }
+            let mut supported = Vec::new();
+            let mut unsupported = Vec::new();
+            for target in targets {
+                if targets_repository.is_active_port_target(&target) {
+                    supported.push(target);
+                } else {
+                    unsupported.push(target);
+                }
+            }
+            Ok((supported, unsupported))
         })
         .await??;
+        for port in unsupported {
+            skipped.push(SkippedPort {
+                port,
+                architecture: Some(architecture.clone()),
+                reason: "port is not buildable on this architecture".to_string(),
+            });
+        }
         if targets.is_empty() {
+            if request.mode == EnqueueMode::Changed {
+                // Keep this architecture in the run so a no-op changed run can
+                // still advance its baseline without affecting other targets.
+                planned.push((repository, Vec::new()));
+            }
             continue;
         }
 
@@ -694,21 +720,26 @@ pub(crate) async fn enqueue_request(
     }
 
     if planned.is_empty() {
-        if request.mode == ikubuilder_protocol::EnqueueMode::Changed {
-            // Non-port file changes (docs, metadata, ...) still advance the
-            // processed baseline; otherwise every later enqueue would redo the
-            // same diff.
+        if request.mode == EnqueueMode::Changed {
             let mut state = app.state.write().await;
-            let mut response = scheduler::apply_plans(
+            let mutated = scheduler::apply_plans(
                 &mut state,
                 &app.store,
                 Vec::new(),
                 &request,
                 util::now_secs(),
             )?;
-            let mut skipped = no_matching_ports_response(None).skipped;
-            response.skipped.append(&mut skipped);
+            let mut response = no_matching_ports_response(architectures.first().cloned());
+            response.skipped.extend(skipped);
+            response.skipped.extend(mutated.skipped);
             return Ok(response);
+        }
+        if !skipped.is_empty() {
+            return Ok(EnqueueResponse {
+                run_id: Uuid::new_v4(),
+                jobs: 0,
+                skipped,
+            });
         }
         return Ok(no_matching_ports_response(architectures.first().cloned()));
     }
@@ -721,8 +752,9 @@ pub(crate) async fn enqueue_request(
         })
         .collect();
     let mut state = app.state.write().await;
-    let response =
+    let mut response =
         scheduler::apply_plans(&mut state, &app.store, plans, &request, util::now_secs())?;
+    response.skipped.extend(skipped);
     Ok(response)
 }
 
@@ -847,21 +879,32 @@ async fn sync_ports_tree(app: &AppState) -> Result<Option<EnqueueResponse>, ApiF
         return Ok(None);
     }
 
-    let processed = app.state.read().await.processed_revision.clone();
-    let Some(processed) = processed else {
-        // On a fresh state database, establish the baseline at the current
-        // HEAD instead of treating every port as changed. Use
-        // --everything-on-start when a full initial build is desired.
+    let known_architectures = app.known_architectures().await;
+    let mut initialized = Vec::new();
+    let mut any_outdated = false;
+    {
         let mut state = app.state.write().await;
-        if state.processed_revision.is_none() {
-            state.processed_revision = Some(head.clone());
-            app.store.save(&state)?;
-            tracing::info!("initialized changed-build baseline at {}", head);
+        for architecture in &known_architectures {
+            match state.processed_revision_for(architecture) {
+                None => {
+                    state.set_processed_revision(architecture, head.clone());
+                    initialized.push(architecture.clone());
+                }
+                Some(revision) if revision != &head => any_outdated = true,
+                Some(_) => {}
+            }
         }
-        return Ok(None);
-    };
+        if !initialized.is_empty() {
+            app.store.save(&state)?;
+            tracing::info!(
+                "initialized changed-build baseline for {} at {}",
+                initialized.join(", "),
+                head
+            );
+        }
+    }
 
-    if processed == head {
+    if !any_outdated {
         return Ok(None);
     }
 
@@ -992,7 +1035,7 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
             repositories: Arc::new(RwLock::new(BTreeMap::new())),
             base_config: config,
             base_platform: platform,
-            configured_architectures: vec!["x86_64".to_string()],
+            configured_architectures: vec!["x86_64".to_string(), "riscv64".to_string()],
             default_architecture: "x86_64".to_string(),
             system_packages_root: None,
             token: None,
@@ -1003,10 +1046,23 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
             .await
             .expect("scan repository");
 
-        // First sync initializes the baseline without enqueueing everything.
+        // First sync initializes every known architecture baseline without
+        // enqueueing everything.
         assert!(sync_ports_tree(&app).await.expect("initial sync").is_none());
         assert_eq!(
-            app.state.read().await.processed_revision.as_deref(),
+            app.state
+                .read()
+                .await
+                .processed_revision_for("x86_64")
+                .map(String::as_str),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            app.state
+                .read()
+                .await
+                .processed_revision_for("riscv64")
+                .map(String::as_str),
             Some(head.as_str())
         );
 
@@ -1036,15 +1092,145 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         {
             let state = app.state.read().await;
             assert_eq!(state.ports_tree_head, new_head);
-            assert_eq!(state.processed_revision.as_deref(), Some(head.as_str()));
+            assert_eq!(
+                state.processed_revision_for("x86_64").map(String::as_str),
+                Some(head.as_str())
+            );
+            let run = state
+                .runs
+                .values()
+                .find(|run| {
+                    run.job_ids.contains(
+                        &state
+                            .jobs
+                            .values()
+                            .find(|job| job.spec.port_id == "foo-1.0")
+                            .expect("queued foo job")
+                            .id,
+                    )
+                })
+                .expect("changed run");
+            assert!(run.architectures.contains(&"x86_64".to_string()));
+            assert!(run.architectures.contains(&"riscv64".to_string()));
             let job = state
                 .jobs
                 .values()
                 .find(|job| job.spec.port_id == "foo-1.0")
                 .expect("queued foo job");
             assert_eq!(job.spec.revision, 2);
+            assert_eq!(job.spec.target_architecture, "x86_64");
             assert_eq!(job.spec.tree_revision.as_deref(), Some(new_head.as_str()));
         }
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn selective_changed_enqueue_uses_selected_architecture_baseline() {
+        if !util::command_available("git") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-buildmaster-selective-changed-{}",
+            Uuid::new_v4()
+        ));
+        let data_dir = dir.join("data");
+        let tree = dir.join("tree");
+        let port_dir = tree.join("dev-libs/foo");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::create_dir_all(&tree).expect("create tree dir");
+        write_recipe_for_architectures(&port_dir, "foo", 1, "x86_64 riscv64");
+        git(&tree, &["init"]);
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", "initial port"]);
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+
+        let store = Arc::new(Store::open(&data_dir).expect("open store"));
+        let mut config = Config::for_builder(
+            tree.clone(),
+            dir.join("work"),
+            "Test <test@example.com>".to_string(),
+            Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        config.output_directory = data_dir.clone();
+        config.packages_path = store.packages_dir.clone();
+        config.repository_path = store.repository_dir.clone();
+        let platform = Platform {
+            kind: PlatformKind::BuildMaster,
+            architecture: Arch::new("x86_64"),
+            machine_triple: "x86_64-unknown-haiku".to_string(),
+            target_architecture: Arch::new("x86_64"),
+            secondary_target_architectures: Vec::new(),
+            system_packages_directory: None,
+        };
+        let state = ServerState {
+            ports_tree_head: head.clone(),
+            processed_revisions: BTreeMap::from([
+                ("riscv64".to_string(), head.clone()),
+                ("x86_64".to_string(), head.clone()),
+            ]),
+            ..ServerState::default()
+        };
+        store.save(&state).expect("save initial state");
+        let app = AppState {
+            store: store.clone(),
+            state: Arc::new(RwLock::new(state)),
+            repositories: Arc::new(RwLock::new(BTreeMap::new())),
+            base_config: config,
+            base_platform: platform,
+            configured_architectures: vec!["x86_64".to_string(), "riscv64".to_string()],
+            default_architecture: "x86_64".to_string(),
+            system_packages_root: None,
+            token: None,
+            version: "test".to_string(),
+            max_attempts: 3,
+        };
+        app.ensure_repository("x86_64")
+            .await
+            .expect("scan x86_64 repository");
+        app.ensure_repository("riscv64")
+            .await
+            .expect("scan riscv64 repository");
+
+        write_recipe_for_architectures(&port_dir, "foo", 2, "x86_64 riscv64");
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", "bump revision"]);
+        let new_head = git(&tree, &["rev-parse", "HEAD"]);
+        app.state.write().await.ports_tree_head = new_head.clone();
+
+        let response = enqueue_request(
+            &app,
+            EnqueueRequest {
+                mode: EnqueueMode::Changed,
+                ports: Vec::new(),
+                architectures: vec!["x86_64".to_string()],
+                revision: None,
+                force: false,
+            },
+        )
+        .await
+        .expect("enqueue selective changed run");
+        assert_eq!(response.jobs, 1);
+        let state = app.state.read().await;
+        let run = &state.runs[&response.run_id];
+        assert_eq!(run.architectures, vec!["x86_64".to_string()]);
+        assert_eq!(run.revision.as_deref(), Some(new_head.as_str()));
+        let job = state.jobs.values().next().expect("changed job");
+        assert_eq!(job.spec.target_architecture, "x86_64");
+        assert_eq!(job.spec.revision, 2);
+        assert_eq!(
+            state.processed_revision_for("x86_64").map(String::as_str),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            state.processed_revision_for("riscv64").map(String::as_str),
+            Some(head.as_str())
+        );
+
+        drop(state);
         drop(app);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1061,6 +1247,13 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
         fs::create_dir_all(&tree).expect("create tree dir");
         write_recipe_for_architectures(&tree.join("dev-libs/foo"), "foo", 1, "x86_64 riscv64");
         write_recipe_for_architectures(&tree.join("dev-libs/bar"), "bar", 1, "x86_64 riscv64");
+        write_recipe_for_architectures(&tree.join("dev-libs/x86_only"), "x86_only", 1, "x86_64");
+        write_recipe_for_architectures(
+            &tree.join("dev-libs/riscv_only"),
+            "riscv_only",
+            1,
+            "riscv64",
+        );
 
         let store = Arc::new(Store::open(&data_dir).expect("open store"));
         let mut config = Config::for_builder(
@@ -1246,6 +1439,47 @@ CHECKSUM_SHA256="000000000000000000000000000000000000000000000000000000000000000
                 .collect();
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].spec.target_architecture, "riscv64");
+        }
+
+        let response = enqueue_request(
+            &app,
+            EnqueueRequest {
+                mode: EnqueueMode::Ports,
+                ports: vec!["x86_only".to_string(), "riscv_only".to_string()],
+                architectures: Vec::new(),
+                revision: None,
+                force: false,
+            },
+        )
+        .await
+        .expect("enqueue architecture-specific ports");
+        assert_eq!(response.jobs, 2);
+        assert!(response.skipped.iter().any(|skipped| {
+            skipped.port == "riscv_only"
+                && skipped.architecture.as_deref() == Some("x86_64")
+                && skipped.reason.contains("not buildable")
+        }));
+        assert!(response.skipped.iter().any(|skipped| {
+            skipped.port == "x86_only"
+                && skipped.architecture.as_deref() == Some("riscv64")
+                && skipped.reason.contains("not buildable")
+        }));
+        {
+            let state = app.state.read().await;
+            let x86_only: Vec<_> = state
+                .jobs
+                .values()
+                .filter(|job| job.spec.port_id == "x86_only-1.0")
+                .collect();
+            let riscv_only: Vec<_> = state
+                .jobs
+                .values()
+                .filter(|job| job.spec.port_id == "riscv_only-1.0")
+                .collect();
+            assert_eq!(x86_only.len(), 1);
+            assert_eq!(x86_only[0].spec.target_architecture, "x86_64");
+            assert_eq!(riscv_only.len(), 1);
+            assert_eq!(riscv_only[0].spec.target_architecture, "riscv64");
         }
 
         let error = enqueue_request(
