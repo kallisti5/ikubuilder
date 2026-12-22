@@ -344,24 +344,7 @@ impl Sandbox {
             script
         );
 
-        let mut sandbox_env: Vec<(String, String)> = env
-            .iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "PATH" | "HOME" | "TMPDIR" | "LIBRARY_PATH"))
-            .cloned()
-            .collect();
-        sandbox_env.push((
-            "PATH".to_string(),
-            "/bin:/boot/system/bin:/boot/system/develop/tools/bin:\
-             /boot/system/develop/tools/x86/bin"
-                .to_string(),
-        ));
-        sandbox_env.push(("HOME".to_string(), "/".to_string()));
-        sandbox_env.push(("TMPDIR".to_string(), "/tmp".to_string()));
-        sandbox_env.push((
-            "LIBRARY_PATH".to_string(),
-            "/boot/system/develop/lib:/boot/system/lib".to_string(),
-        ));
-        sandbox_env.push(("HAIKU_USE_VENDOR_DIRECTORIES".to_string(), "1".to_string()));
+        let sandbox_env = sandbox_phase_env(env);
 
         let mut command = Command::new("/bin/bash");
         command
@@ -398,6 +381,28 @@ impl Sandbox {
 
         shell::run_command_streaming(command, log).context("running recipe action inside chroot")
     }
+}
+
+fn sandbox_phase_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut sandbox_env: Vec<(String, String)> = env
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "PATH" | "HOME" | "TMPDIR" | "LIBRARY_PATH"))
+        .cloned()
+        .collect();
+    sandbox_env.push((
+        "PATH".to_string(),
+        "/bin:/boot/system/bin:/boot/system/develop/tools/bin:\
+         /boot/system/develop/tools/x86/bin"
+            .to_string(),
+    ));
+    sandbox_env.push(("HOME".to_string(), "/".to_string()));
+    sandbox_env.push(("TMPDIR".to_string(), "/tmp".to_string()));
+    // Deliberately leave LIBRARY_PATH unset. Haiku's runtime_loader treats
+    // LIBRARY_PATH as an override for its default search path, and setting it
+    // to only the standard system directories hides tool-local libraries such
+    // as /boot/system/develop/tools/rust/lib (breaking rustc silently).
+    sandbox_env.push(("HAIKU_USE_VENDOR_DIRECTORIES".to_string(), "1".to_string()));
+    sandbox_env
 }
 
 fn rewrite_sandbox_variables(
@@ -487,6 +492,21 @@ mod tests {
             variables["ikubuilderStagePrefix"],
             "/packaging/links/yara-4.4.0-2/.self"
         );
+    }
+
+    #[test]
+    fn sandbox_phase_env_does_not_override_library_path() {
+        let env = vec![
+            ("PATH".to_string(), "/host/bin".to_string()),
+            ("LIBRARY_PATH".to_string(), "/host/lib".to_string()),
+            ("CUSTOM".to_string(), "1".to_string()),
+        ];
+        let sandbox_env: BTreeMap<String, String> = sandbox_phase_env(&env).into_iter().collect();
+        assert!(!sandbox_env.contains_key("LIBRARY_PATH"));
+        assert_eq!(sandbox_env["HOME"], "/");
+        assert_eq!(sandbox_env["TMPDIR"], "/tmp");
+        assert_eq!(sandbox_env["CUSTOM"], "1");
+        assert!(sandbox_env["PATH"].contains("/boot/system/bin"));
     }
 
     #[test]
