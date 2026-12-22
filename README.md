@@ -81,6 +81,10 @@ $ ldd target/x86_64-unknown-linux-musl/release/ikubuilder
 The buildmaster bundles SQLite, so cross-compiling it requires a matching C
 compiler (such as `musl-gcc`) in addition to the Rust target.
 
+Pushing a tag matching `v*` runs `.github/workflows/release.yml`, which builds
+the three static `x86_64-unknown-linux-musl` binaries, verifies they are
+static, and attaches a checksummed tarball to the GitHub release.
+
 The same approach works for `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, and the other musl targets.
 

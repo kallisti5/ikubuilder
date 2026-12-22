@@ -1,0 +1,72 @@
+name: Release static binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  MUSL_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    name: Build static Linux/musl binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes file musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.MUSL_TARGET }}
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.MUSL_TARGET }}
+
+      - name: Build static binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --workspace --target "${MUSL_TARGET}"
+
+      - name: Verify binaries are static
+        run: |
+          set -euo pipefail
+          for binary in ikubuilder ikubuilder-buildmaster ikubuilder-builder; do
+            path="target/${MUSL_TARGET}/release/${binary}"
+            file "${path}"
+            if ! file "${path}" | grep -Eq 'statically linked|static-pie linked'; then
+              echo "::error::${binary} is not a static executable"
+              exit 1
+            fi
+          done
+
+      - name: Package release artifacts
+        run: |
+          set -euo pipefail
+          archive="ikubuilder-${GITHUB_REF_NAME}-${MUSL_TARGET}.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/${archive}" -C "target/${MUSL_TARGET}/release" \
+            ikubuilder ikubuilder-buildmaster ikubuilder-builder
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
