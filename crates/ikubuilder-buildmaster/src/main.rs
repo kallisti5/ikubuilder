@@ -64,6 +64,10 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     max_attempts: u32,
 
+    /// Seconds without log output before a running job is marked stalled (0 disables).
+    #[arg(long, default_value_t = 6 * 60 * 60)]
+    stall_timeout: u64,
+
     /// Seconds between automatic git pulls and changed-port builds (0 disables).
     #[arg(long, default_value_t = 900)]
     sync_interval: u64,
@@ -187,8 +191,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    let _ticker =
-        api::spawn_lease_ticker(app_state.clone(), args.heartbeat_timeout, args.max_attempts);
+    let _ticker = api::spawn_lease_ticker(
+        app_state.clone(),
+        args.heartbeat_timeout,
+        args.max_attempts,
+        args.stall_timeout,
+    );
     let _tree_ticker = api::spawn_tree_sync_ticker(app_state.clone(), args.sync_interval);
 
     let app = api::router(app_state.clone(), args.mcp);

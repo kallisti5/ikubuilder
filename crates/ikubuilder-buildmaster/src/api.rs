@@ -774,6 +774,7 @@ pub fn spawn_lease_ticker(
     app: AppState,
     heartbeat_timeout: u64,
     max_attempts: u32,
+    stall_timeout: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -792,6 +793,11 @@ pub fn spawn_lease_ticker(
                 Ok(true) => tracing::warn!("requeued jobs from lost builders"),
                 Ok(false) => {}
                 Err(error) => tracing::error!("lease expiry failed: {}", error),
+            }
+            match scheduler::expire_stalled_jobs(&mut state, &app.store, now, stall_timeout) {
+                Ok(true) => tracing::warn!("marked stalled jobs and stopped their build runs"),
+                Ok(false) => {}
+                Err(error) => tracing::error!("stall detection failed: {}", error),
             }
         }
     })

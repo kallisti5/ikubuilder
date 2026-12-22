@@ -62,6 +62,7 @@ Flags:
 | `--system-packages-directory` | root of the per-architecture base system package sets (`<root>/<architecture>/...`), used for dependency solving and synced to builders for build sandboxes |
 | `--heartbeat-timeout` | seconds before a builder is considered lost (default 180) |
 | `--max-attempts` | attempts before a lost job is failed (default 3) |
+| `--stall-timeout` | seconds without build log output before an active job is marked **Stalled** and its run is stopped (default 21600, i.e. 6 hours; 0 disables) |
 | `--sync-interval` | seconds between automatic git pulls and changed-port builds (default 900; 0 disables) |
 | `--mcp` | expose the optional Model Context Protocol JSON-RPC endpoint at `/mcp` |
 | `--everything-on-start` | enqueue all active ports immediately |
@@ -222,6 +223,14 @@ Every enqueue creates a `BuildRun`; its jobs are visible in the dashboard and
 The server expires builders that have not heartbeat within
 `--heartbeat-timeout`. Their jobs are returned to **Ready** and tried again. After
 `--max-attempts`, the job is marked **Failed** instead of being requeued.
+
+Builders can keep heartbeating while a build is genuinely stuck. The server also
+tracks the last successful log chunk for each active job. If no log output is
+received for more than `--stall-timeout` seconds (default 6 hours), the job is
+terminated with the terminal **Stalled** state and its build run is stopped;
+remaining non-terminal jobs in that run are marked **Skipped**, dependent jobs
+in other runs are marked **Lost**, and the builder is asked to cancel on its
+next heartbeat.
 
 Jobs are never silently lost: a terminal state is visible in the dashboard and
 in `state.db`.

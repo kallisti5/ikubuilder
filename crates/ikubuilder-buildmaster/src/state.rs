@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const DATABASE_FILE: &str = "state.db";
 
 fn architecture_key(architecture: &str) -> String {
@@ -186,6 +186,7 @@ fn add_job_count(counts: &mut JobCounts, state: JobState) {
         JobState::Failed => counts.failed += 1,
         JobState::Lost => counts.lost += 1,
         JobState::Skipped => counts.skipped += 1,
+        JobState::Stalled => counts.stalled += 1,
     }
 }
 
@@ -639,7 +640,8 @@ fn initialize_schema(
             assigned_to TEXT,
             attempts INTEGER NOT NULL,
             error TEXT,
-            log_lines INTEGER NOT NULL
+            log_lines INTEGER NOT NULL,
+            last_log_at INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
@@ -763,6 +765,10 @@ fn initialize_schema(
             [],
         )
         .db()?;
+    }
+    if !table_has_column(&tx, "jobs", "last_log_at")? {
+        tx.execute("ALTER TABLE jobs ADD COLUMN last_log_at INTEGER", [])
+            .db()?;
     }
     if version == 1 || version == 2 {
         if let Some(revision) = tx
@@ -919,7 +925,7 @@ fn load_jobs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildJ
             "SELECT id, port_id, port_name, version, revision, category, recipe_path, \
              target_architecture, secondary_architecture, tree_revision, state, \
              created_at, updated_at, started_at, finished_at, assigned_to, attempts, \
-             error, log_lines FROM jobs",
+             error, log_lines, last_log_at FROM jobs",
         )
         .db()?;
     let mut rows = stmt.query([]).db()?;
@@ -959,6 +965,7 @@ fn load_jobs(conn: &Connection) -> ikubuilder_core::Result<BTreeMap<Uuid, BuildJ
             attempts: row.get::<_, i64>(16).db()? as u32,
             error: row.get(17).db()?,
             log_lines: row.get::<_, i64>(18).db()? as u64,
+            last_log_at: row.get::<_, Option<i64>>(19).db()?.map(|v| v as u64),
         };
         jobs.insert(id, job);
     }
@@ -1391,9 +1398,9 @@ fn upsert_job(conn: &Connection, job: &BuildJob) -> ikubuilder_core::Result<()> 
         "INSERT INTO jobs (id, port_id, port_name, version, revision, category, \
          recipe_path, target_architecture, secondary_architecture, tree_revision, \
          state, created_at, updated_at, started_at, finished_at, assigned_to, \
-         attempts, error, log_lines) \
+         attempts, error, log_lines, last_log_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-         ?15, ?16, ?17, ?18, ?19) \
+         ?15, ?16, ?17, ?18, ?19, ?20) \
          ON CONFLICT(id) DO UPDATE SET port_id = excluded.port_id, \
          port_name = excluded.port_name, version = excluded.version, \
          revision = excluded.revision, category = excluded.category, \
@@ -1404,7 +1411,8 @@ fn upsert_job(conn: &Connection, job: &BuildJob) -> ikubuilder_core::Result<()> 
          created_at = excluded.created_at, updated_at = excluded.updated_at, \
          started_at = excluded.started_at, finished_at = excluded.finished_at, \
          assigned_to = excluded.assigned_to, attempts = excluded.attempts, \
-         error = excluded.error, log_lines = excluded.log_lines",
+         error = excluded.error, log_lines = excluded.log_lines, \
+         last_log_at = excluded.last_log_at",
     )
     .db()?
     .execute(params![
@@ -1427,6 +1435,7 @@ fn upsert_job(conn: &Connection, job: &BuildJob) -> ikubuilder_core::Result<()> 
         job.attempts as i64,
         job.error,
         job.log_lines as i64,
+        job.last_log_at.map(|v| v as i64),
     ])
     .db()?;
 
@@ -2149,6 +2158,7 @@ mod tests {
             attempts: 2,
             error: Some("warnings".to_string()),
             log_lines: 42,
+            last_log_at: Some(18),
         };
         let builder = BuilderInfo {
             id: builder_id,
@@ -2282,6 +2292,57 @@ mod tests {
         );
         assert_eq!(state.processed_revision_for("riscv64"), None);
         assert!(state.is_available("x86_64", "foo-1.0-1"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_jobs_table_without_last_log_at() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).expect("create state dir");
+        {
+            let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open v3 db");
+            conn.execute_batch(
+                "
+                PRAGMA user_version = 3;
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    port_id TEXT NOT NULL,
+                    port_name TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    recipe_path TEXT NOT NULL,
+                    target_architecture TEXT NOT NULL,
+                    secondary_architecture TEXT,
+                    tree_revision TEXT,
+                    state TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    started_at INTEGER,
+                    finished_at INTEGER,
+                    assigned_to TEXT,
+                    attempts INTEGER NOT NULL,
+                    error TEXT,
+                    log_lines INTEGER NOT NULL
+                );
+                INSERT INTO jobs (
+                    id, port_id, port_name, version, revision, category,
+                    recipe_path, target_architecture, state, created_at,
+                    updated_at, attempts, log_lines
+                ) VALUES (
+                    '00000000-0000-0000-0000-000000000001', 'foo-1.0', 'foo',
+                    '1.0', 1, 'test', 'test/foo.recipe', 'x86_64', 'ready',
+                    1, 1, 0, 0
+                );
+                ",
+            )
+            .expect("create v3 schema");
+        }
+        let store = Store::open(&dir).expect("migrate store");
+        let state = store.load().expect("load migrated state");
+        let job = state.jobs.values().next().expect("loaded job");
+        assert_eq!(job.state, JobState::Ready);
+        assert_eq!(job.last_log_at, None);
         let _ = fs::remove_dir_all(dir);
     }
 

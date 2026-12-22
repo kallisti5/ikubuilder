@@ -37,7 +37,7 @@
   tr:last-child td { border-bottom: none; }
   .state { font-weight: 700; }
   .state.succeeded { color: var(--ok); }
-  .state.failed, .state.lost { color: var(--bad); }
+  .state.failed, .state.lost, .state.stalled { color: var(--bad); }
   .state.ready, .state.assigned, .state.running, .state.busy { color: var(--warn); }
   .state.online { color: var(--ok); }
   .state.blocked, .state.offline { color: var(--muted); }
@@ -141,7 +141,7 @@ function renderCards(counts) {
   const items = [
     ["total", counts.total], ["ready", counts.ready], ["building", counts.assigned + counts.running],
     ["blocked", counts.blocked], ["succeeded", counts.succeeded], ["failed", counts.failed],
-    ["lost", counts.lost],
+    ["lost", counts.lost], ["stalled", counts.stalled || 0],
   ];
   $("cards").innerHTML = items.map(([label, num]) =>
     `<div class="card"><div class="num">${num}</div><div class="label">${label}</div></div>`

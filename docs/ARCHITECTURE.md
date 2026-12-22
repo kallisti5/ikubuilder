@@ -265,6 +265,12 @@ their jobs up to `--max-attempts`, and fails them after that. Jobs for an
 architecture with only lost/offline builders remain queued until a matching
 builder claims them.
 
+The same ticker tracks active job log activity separately from heartbeats. A
+job that produces no log output for longer than `--stall-timeout` (6 hours by
+default) is terminated in the terminal **Stalled** state; its build run stops,
+remaining jobs in that run are skipped, and dependents outside the run are
+marked lost.
+
 On success the server verifies that every expected `.hpkg` was uploaded (and
 checks optional size/SHA-256 metadata), adds the produced versioned names to
 that artifact architecture's available set, and promotes dependents for that

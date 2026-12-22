@@ -541,6 +541,8 @@ pub fn claim(
         job.state = JobState::Assigned;
         job.assigned_to = Some(builder_id);
         job.attempts += 1;
+        job.started_at = None;
+        job.last_log_at = None;
         job.updated_at = now;
     }
     if let Some(builder) = state.builders.get_mut(&builder_id) {
@@ -589,8 +591,12 @@ pub fn heartbeat(
             }
             Some(job) if job.assigned_to == Some(builder_id) => {
                 // Stale heartbeat racing with completion: the job is already
-                // terminal. Clear any stale builder pointer, but do not cancel
-                // the agent, which is otherwise healthy and ready for new work.
+                // terminal. Tell the builder to stop if the job was stalled or
+                // stopped with its run; otherwise keep an otherwise healthy
+                // agent available for new work.
+                if matches!(job.state, JobState::Stalled | JobState::Skipped) {
+                    cancel = true;
+                }
                 if builder.current_job == Some(job_id) {
                     builder.current_job = None;
                     if builder.state == BuilderState::Busy {
@@ -643,6 +649,9 @@ pub fn append_log(
         .get_mut(&job_id)
         .ok_or_else(|| ikubuilder_core::Error::msg("unknown job"))?;
     job.log_lines += lines.len() as u64;
+    if !lines.is_empty() {
+        job.last_log_at = Some(now);
+    }
     job.updated_at = now;
     store.append_log(job_id, sequence, &lines)?;
     store.save(state)?;
@@ -920,7 +929,7 @@ fn update_build_status(state: &mut State) {
         "building".to_string()
     } else if counts.ready + counts.blocked > 0 {
         "queued".to_string()
-    } else if counts.failed + counts.lost > 0 {
+    } else if counts.failed + counts.lost + counts.stalled > 0 {
         "complete (with failures)".to_string()
     } else if counts.total == 0 {
         "idle".to_string()
@@ -1014,6 +1023,98 @@ pub fn expire_leases(
     }
     finish_runs(state, now);
 
+    update_build_status(state);
+    store.save(state)?;
+    Ok(true)
+}
+
+/// Terminate builds that have not produced log output within the stall timeout.
+/// The stalled job enters the terminal `Stalled` state and any affected build
+/// run is stopped so it cannot hang or advance changed-build baselines.
+pub fn expire_stalled_jobs(
+    state: &mut State,
+    store: &Store,
+    now: u64,
+    stall_timeout: u64,
+) -> ikubuilder_core::Result<bool> {
+    if stall_timeout == 0 {
+        return Ok(false);
+    }
+    let stalled_ids: Vec<Uuid> = state
+        .jobs
+        .values()
+        .filter(|job| {
+            if !job.state.is_active() {
+                return false;
+            }
+            let last_output = job.last_log_at.or(job.started_at).unwrap_or(job.updated_at);
+            now.saturating_sub(last_output) > stall_timeout
+        })
+        .map(|job| job.id)
+        .collect();
+    if stalled_ids.is_empty() {
+        return Ok(false);
+    }
+
+    let stalled_set: BTreeSet<Uuid> = stalled_ids.iter().copied().collect();
+    let mut stopped_jobs = BTreeSet::new();
+    for job_id in &stalled_ids {
+        if let Some(job) = state.jobs.get_mut(job_id) {
+            job.state = JobState::Stalled;
+            job.finished_at = Some(now);
+            job.updated_at = now;
+            job.error = Some(format!(
+                "no log output for more than {} seconds",
+                stall_timeout
+            ));
+            stopped_jobs.insert(*job_id);
+        }
+    }
+
+    let affected_runs: Vec<(Uuid, Vec<Uuid>, String)> = state
+        .runs
+        .values()
+        .filter_map(|run| {
+            let stalled_job = run
+                .job_ids
+                .iter()
+                .find(|job_id| stalled_set.contains(job_id))?;
+            let label = state
+                .jobs
+                .get(stalled_job)
+                .map(|job| job.spec.port_id.clone())
+                .unwrap_or_else(|| stalled_job.to_string());
+            Some((run.id, run.job_ids.clone(), label))
+        })
+        .collect();
+
+    for (run_id, job_ids, stalled_label) in &affected_runs {
+        for job_id in job_ids {
+            if stalled_set.contains(job_id) {
+                continue;
+            }
+            if let Some(job) = state.jobs.get_mut(job_id) {
+                if !job.state.is_terminal() {
+                    job.state = JobState::Skipped;
+                    job.finished_at = Some(now);
+                    job.updated_at = now;
+                    job.error = Some(format!(
+                        "build run stopped because job '{}' stalled",
+                        stalled_label
+                    ));
+                    stopped_jobs.insert(*job_id);
+                }
+            }
+        }
+        if let Some(run) = state.runs.get_mut(run_id) {
+            run.finished_at = Some(now);
+        }
+    }
+
+    for job_id in stopped_jobs {
+        propagate_lost(state, &job_id, now);
+    }
+    finish_runs(state, now);
     update_build_status(state);
     store.save(state)?;
     Ok(true)
@@ -1792,6 +1893,139 @@ mod tests {
         assert_eq!(state.jobs[&job_id].state, JobState::Ready);
         assert_eq!(state.jobs[&job_id].assigned_to, None);
         assert_eq!(state.jobs[&job_id].started_at, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stalled_job_is_marked_stalled_and_stops_run() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let builder_id = register_test_builder(&mut state, &store, 0);
+
+        let mut stalled_job = make_job("vim", JobState::Running, &[], &["vim-1.0"]);
+        let stalled_id = stalled_job.id;
+        stalled_job.assigned_to = Some(builder_id);
+        stalled_job.started_at = Some(100);
+        stalled_job.last_log_at = Some(200);
+        stalled_job.updated_at = 900;
+        state.jobs.insert(stalled_id, stalled_job);
+        let builder = state.builders.get_mut(&builder_id).unwrap();
+        builder.state = BuilderState::Busy;
+        builder.current_job = Some(stalled_id);
+
+        let other = make_job("other", JobState::Ready, &[], &["other-1.0"]);
+        let other_id = other.id;
+        state.jobs.insert(other_id, other);
+        let dependent = make_job(
+            "dependent",
+            JobState::Blocked,
+            &["vim-1.0"],
+            &["dependent-1.0"],
+        );
+        let dependent_id = dependent.id;
+        state.jobs.insert(dependent_id, dependent);
+
+        let run_id = Uuid::new_v4();
+        state.runs.insert(
+            run_id,
+            BuildRun {
+                id: run_id,
+                mode: EnqueueMode::Ports,
+                created_at: 0,
+                sequence: 1,
+                finished_at: None,
+                revision: Some("rev".to_string()),
+                architectures: vec!["x86_64".to_string()],
+                job_ids: vec![stalled_id, other_id],
+            },
+        );
+
+        let stall_timeout = 6 * 60 * 60;
+        assert!(
+            !expire_stalled_jobs(&mut state, &store, 200 + stall_timeout, stall_timeout).unwrap()
+        );
+        assert_eq!(state.jobs[&stalled_id].state, JobState::Running);
+
+        let now = 200 + stall_timeout + 1;
+        assert!(expire_stalled_jobs(&mut state, &store, now, stall_timeout).unwrap());
+        assert_eq!(state.jobs[&stalled_id].state, JobState::Stalled);
+        assert_eq!(state.jobs[&stalled_id].finished_at, Some(now));
+        assert!(state.jobs[&stalled_id]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no log output"));
+        assert_eq!(state.jobs[&other_id].state, JobState::Skipped);
+        assert!(state.jobs[&other_id]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("build run stopped"));
+        assert_eq!(state.runs[&run_id].finished_at, Some(now));
+        assert_eq!(state.jobs[&dependent_id].state, JobState::Lost);
+        assert_eq!(state.counts().stalled, 1);
+
+        let generation = builder_generation(&state, builder_id);
+        let cancel = heartbeat(
+            &mut state,
+            &store,
+            builder_id,
+            generation,
+            Some(stalled_id),
+            now + 1,
+        )
+        .unwrap();
+        assert!(cancel);
+        assert_eq!(state.builders[&builder_id].current_job, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stall_timeout_uses_last_log_output_or_started_time() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let stall_timeout = 100;
+
+        let mut logged_job = make_job("logged", JobState::Running, &[], &["logged-1.0"]);
+        let logged_id = logged_job.id;
+        logged_job.started_at = Some(10);
+        logged_job.last_log_at = Some(50);
+        logged_job.updated_at = 500;
+        state.jobs.insert(logged_id, logged_job);
+
+        let mut no_log_job = make_job("silent", JobState::Running, &[], &["silent-1.0"]);
+        let no_log_id = no_log_job.id;
+        no_log_job.started_at = Some(20);
+        no_log_job.updated_at = 500;
+        state.jobs.insert(no_log_id, no_log_job);
+
+        assert!(expire_stalled_jobs(&mut state, &store, 140, stall_timeout).unwrap());
+        assert_eq!(state.jobs[&logged_id].state, JobState::Running);
+        assert_eq!(state.jobs[&no_log_id].state, JobState::Stalled);
+
+        assert!(expire_stalled_jobs(&mut state, &store, 151, stall_timeout).unwrap());
+        assert_eq!(state.jobs[&logged_id].state, JobState::Stalled);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_log_updates_last_log_timestamp_only_for_output() {
+        let (store, dir) = test_store();
+        let mut state = State::default();
+        let mut job = make_job("foo", JobState::Running, &[], &["foo-1.0"]);
+        let job_id = job.id;
+        job.started_at = Some(10);
+        state.jobs.insert(job_id, job);
+
+        append_log(&mut state, &store, job_id, 0, vec!["line".to_string()], 100).unwrap();
+        assert_eq!(state.jobs[&job_id].last_log_at, Some(100));
+        assert_eq!(state.jobs[&job_id].log_lines, 1);
+
+        append_log(&mut state, &store, job_id, 1, Vec::new(), 200).unwrap();
+        assert_eq!(state.jobs[&job_id].last_log_at, Some(100));
 
         let _ = std::fs::remove_dir_all(dir);
     }

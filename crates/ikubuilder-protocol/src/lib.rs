@@ -147,13 +147,19 @@ pub enum JobState {
     /// A dependency failed, so this job can never run.
     Lost,
     Skipped,
+    /// The build stopped producing log output and was terminated.
+    Stalled,
 }
 
 impl JobState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            JobState::Succeeded | JobState::Failed | JobState::Lost | JobState::Skipped
+            JobState::Succeeded
+                | JobState::Failed
+                | JobState::Lost
+                | JobState::Skipped
+                | JobState::Stalled
         )
     }
 
@@ -176,6 +182,9 @@ pub struct BuildJob {
     pub attempts: u32,
     pub error: Option<String>,
     pub log_lines: u64,
+    /// Last time the builder sent log output for this job.
+    #[serde(default)]
+    pub last_log_at: Option<u64>,
 }
 
 impl BuildJob {
@@ -192,6 +201,7 @@ impl BuildJob {
             attempts: 0,
             error: None,
             log_lines: 0,
+            last_log_at: None,
         }
     }
 }
@@ -317,6 +327,8 @@ pub struct JobCounts {
     pub failed: usize,
     pub lost: usize,
     pub skipped: usize,
+    #[serde(default)]
+    pub stalled: usize,
     pub total: usize,
 }
 
