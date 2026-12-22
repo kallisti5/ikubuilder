@@ -100,8 +100,8 @@
 
   <h2>Jobs</h2>
   <table>
-    <thead><tr><th>port</th><th>architecture</th><th>state</th><th>missing</th><th>attempts</th><th>started</th><th>finished</th><th>log</th><th>error</th></tr></thead>
-    <tbody id="jobs"><tr><td colspan="9" class="empty">no jobs</td></tr></tbody>
+    <thead><tr><th>port</th><th>architecture</th><th>state</th><th>missing</th><th>attempts</th><th>started</th><th>finished</th><th>Duration</th><th>log</th><th>error</th></tr></thead>
+    <tbody id="jobs"><tr><td colspan="10" class="empty">no jobs</td></tr></tbody>
   </table>
 
 <script>
@@ -135,6 +135,26 @@ function statePill(state) {
 function time(secs) {
   if (!secs) return "—";
   return new Date(secs * 1000).toLocaleTimeString();
+}
+
+function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = seconds / 60;
+  if (minutes < 60) {
+    const rounded = minutes < 10 ? Math.round(minutes * 10) / 10 : Math.round(minutes);
+    return `${rounded}m`;
+  }
+  const hours = minutes / 60;
+  return `${Math.round(hours * 10) / 10}h`;
+}
+
+function jobDuration(job, now) {
+  if (!job.started_at) return "—";
+  const end = job.finished_at ?? now ?? Math.floor(Date.now() / 1000);
+  return formatDuration(Math.max(0, end - job.started_at));
 }
 
 function renderCards(counts) {
@@ -201,9 +221,9 @@ function renderBuilders(builders) {
     </tr>`).join("");
 }
 
-function renderJobs(jobs) {
+function renderJobs(jobs, now) {
   if (!jobs.length) {
-    $("jobs").innerHTML = '<tr><td colspan="9" class="empty">no jobs</td></tr>';
+    $("jobs").innerHTML = '<tr><td colspan="10" class="empty">no jobs</td></tr>';
     return;
   }
   $("jobs").innerHTML = jobs.map((j) => `
@@ -215,6 +235,7 @@ function renderJobs(jobs) {
       <td>${j.attempts}</td>
       <td>${time(j.started_at)}</td>
       <td>${time(j.finished_at)}</td>
+      <td>${jobDuration(j, now)}</td>
       <td><a target="_blank" href="/api/v1/jobs/${j.id}/log">log</a></td>
       <td class="err">${esc(j.error || "")}</td>
     </tr>`).join("");
@@ -234,7 +255,7 @@ async function refresh() {
     renderArchitectureOptions(architectures);
     renderArchitectures(architectures, status.counts_by_architecture, status.builders);
     renderBuilders(status.builders);
-    renderJobs(status.jobs);
+    renderJobs(status.jobs, status.now);
   } catch (error) {
     $("build-status").textContent = "unreachable";
     $("build-status").className = "pill err";
