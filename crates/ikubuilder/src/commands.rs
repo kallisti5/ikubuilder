@@ -97,6 +97,7 @@ pub fn build(
         create_source_packages,
     )?;
     build::check_build_environment(&context.config)?;
+    lint_targets(&context.repository, &args.ports).context("linting requested ports")?;
 
     let targets = resolve_targets(&context.repository, &args.ports)?;
 
@@ -325,18 +326,11 @@ pub fn lint(
 ) -> Result<()> {
     let context = Context::load(config, ports_tree, jobs, true, false, None)?;
     if let Some(port) = args.port {
-        let id = resolve_target(&context.repository, &port)?;
-        let entry = context.repository.entry(&id).unwrap();
-        match context
-            .repository
-            .load_port(&entry.name, &entry.version, None)
-        {
-            Ok(_) => {
-                println!("{}: ok", id);
-                Ok(())
-            }
-            Err(error) => bail!("{}: {}", id, error),
+        let checked = lint_targets(&context.repository, &[port])?;
+        for id in checked {
+            println!("{}: ok", id);
         }
+        Ok(())
     } else {
         let failures = context
             .repository
@@ -476,6 +470,64 @@ pub fn ports_for_packages(
     Ok(())
 }
 
+fn lint_port_id(repository: &Repository, id: &str) -> Result<()> {
+    let entry = repository
+        .entry(id)
+        .ok_or_else(|| anyhow::anyhow!("{} not found in tree", id))?;
+    repository
+        .load_port(&entry.name, &entry.version, None)
+        .map(|_| ())
+        .with_context(|| format!("recipe validation failed for {}", id))
+}
+
+fn lint_targets(repository: &Repository, specs: &[String]) -> Result<Vec<String>> {
+    let mut checked = Vec::new();
+    for spec in specs {
+        if repository.entry(spec).is_some() {
+            lint_port_id(repository, spec)?;
+            checked.push(spec.clone());
+            continue;
+        }
+
+        let versions = repository.versions_for(spec);
+        if !versions.is_empty() {
+            if let Some(version) = repository.active_version(spec) {
+                let id = format!("{}-{}", spec, version);
+                lint_port_id(repository, &id)?;
+                checked.push(id);
+                continue;
+            }
+
+            let mut failures = Vec::new();
+            for version in versions.iter().rev() {
+                let id = format!("{}-{}", spec, version);
+                match lint_port_id(repository, &id) {
+                    Ok(()) => checked.push(id),
+                    Err(error) => failures.push(format!("{:#}", error)),
+                }
+            }
+            if !failures.is_empty() {
+                bail!("{}", failures.join("\n"));
+            }
+            bail!("no buildable version of {}", spec);
+        }
+
+        if let Some((name, version)) = spec.rsplit_once('-') {
+            if repository
+                .versions_for(name)
+                .iter()
+                .any(|candidate| candidate == version)
+            {
+                lint_port_id(repository, spec)?;
+                checked.push(spec.clone());
+                continue;
+            }
+        }
+        bail!("{} not found in tree", spec);
+    }
+    Ok(checked)
+}
+
 fn resolve_targets(repository: &Repository, specs: &[String]) -> Result<Vec<String>> {
     specs
         .iter()
@@ -503,4 +555,86 @@ fn resolve_target(repository: &Repository, spec: &str) -> Result<String> {
         }
     }
     bail!("{} not found in tree", spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_recipe(tree: &std::path::Path, name: &str, provides: &str) {
+        let dir = tree.join("haiku-apps").join(name);
+        std::fs::create_dir_all(&dir).expect("create port dir");
+        let recipe = format!(
+            r#"
+SUMMARY="Example {name} package"
+DESCRIPTION="Example {name} package description"
+HOMEPAGE="https://example.com/{name}"
+COPYRIGHT="2026 Test"
+LICENSE="MIT"
+REVISION="1"
+ARCHITECTURES="all"
+PROVIDES="
+	{name} = 1.0
+	{provides}
+	"
+SOURCE_URI="https://example.com/{name}-1.0.tar.gz"
+CHECKSUM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+"#
+        );
+        std::fs::write(dir.join(format!("{name}-1.0.recipe")), recipe).expect("write recipe");
+    }
+
+    fn test_repository(tree: &std::path::Path) -> Repository {
+        let config = Config::for_builder(
+            tree.to_path_buf(),
+            tree.join("work"),
+            "Test <test@example.com>".to_string(),
+            ikubuilder_core::architecture::Arch::new("x86_64"),
+            Vec::new(),
+            None,
+        )
+        .expect("builder config");
+        let platform = Platform::detect(&config, false).expect("detect platform");
+        Repository::scan(config, platform, PortOptions::default()).expect("scan repository")
+    }
+
+    fn temp_tree() -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ikubuilder-commands-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp tree");
+        dir
+    }
+
+    #[test]
+    fn lint_targets_reports_recipe_errors_before_build() {
+        let tree = temp_tree();
+        write_test_recipe(&tree, "broken", "cmd:broken-tool");
+
+        let repository = test_repository(&tree);
+        let error = lint_targets(&repository, &["broken".to_string()])
+            .expect_err("broken recipe should fail lint");
+        let message = format!("{:#}", error);
+        assert!(message.contains("dashes are not allowed"), "{message}");
+        assert!(message.contains("cmd:broken-tool"), "{message}");
+
+        let _ = std::fs::remove_dir_all(tree);
+    }
+
+    #[test]
+    fn lint_targets_accepts_valid_recipe() {
+        let tree = temp_tree();
+        write_test_recipe(&tree, "good", "cmd:good_tool");
+
+        let repository = test_repository(&tree);
+        let checked = lint_targets(&repository, &["good".to_string()]).expect("valid recipe");
+        assert_eq!(checked, vec!["good-1.0".to_string()]);
+
+        let _ = std::fs::remove_dir_all(tree);
+    }
 }
